@@ -21,8 +21,7 @@ defmodule Asciinema.Streaming.Parser.AlisV1 do
     {:error, "unsupported ALiS version/configuration: #{inspect(rest)}"}
   end
 
-  def parse({:binary, <<0x01::8, _::binary>> = frame}, %{status: status} = state, _now_us)
-      when status in [:init, :eot] do
+  def parse({:binary, <<0x01::8, _::binary>> = frame}, %{status: :init} = state, _now_us) do
     with {:ok, {:init, init}} <- Alis.V1.decode_frame(frame) do
       {:ok, [init: init], %{state | status: :online, time_offset: init.time}}
     end

@@ -56,7 +56,7 @@ defmodule AsciinemaWeb.StreamProducerSocketTest do
   end
 
   describe "ALiS message flow" do
-    test "init starts the server, events flow with absolute times, EOT stops the server" do
+    test "EOT stops the server but keeps the producer socket open with pings" do
       {stream, state} = open_socket()
       StreamServer.subscribe(stream.id, [:reset, :output, :end])
 
@@ -76,11 +76,14 @@ defmodule AsciinemaWeb.StreamProducerSocketTest do
       {:ok, state} = handle(state, eot_frame(2, 50))
 
       assert_receive %StreamServer.Update{event: :end, data: _}, 2_000
+      assert state.session.phase == :eot
+      refute Streaming.get_stream(stream.id).live
 
-      # after EOT another init restarts the stream
-      {:ok, _state} = handle(state, init_frame(time: 1_000))
+      assert {:ok, ^state} = StreamProducerSocket.handle_info(:server_heartbeat, state)
+      assert {:push, {:ping, ""}, ^state} = StreamProducerSocket.handle_info(:client_ping, state)
+      assert :ok = StreamProducerSocket.terminate(:remote, state)
 
-      assert_receive %StreamServer.Update{event: :reset, data: _}
+      assert {:stop, :message_parsing_error, {4005, _}, ^state} = handle(state, init_frame())
     end
 
     test "the negotiated protocol is persisted at connection time, before any frame" do

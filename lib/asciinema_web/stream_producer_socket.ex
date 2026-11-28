@@ -55,8 +55,7 @@ defmodule AsciinemaWeb.StreamProducerSocket do
         state = %{
           stream_id: stream.id,
           user_agent: user_agent,
-          session: session,
-          heartbeat_token: nil
+          session: session
         }
 
         {:ok, state} = execute_effects(effects, state)
@@ -115,14 +114,11 @@ defmodule AsciinemaWeb.StreamProducerSocket do
     {:push, {:ping, ""}, state}
   end
 
-  # a single heartbeat chain per stream start: each {:reset_stream, _} effect
-  # mints a new token, orphaning any chain from a previous init
-  def handle_info({:server_heartbeat, token}, %{heartbeat_token: token} = state) do
+  def handle_info(:server_heartbeat, state) do
     if ProducerSession.online?(state.session) do
-      Process.send_after(self(), {:server_heartbeat, token}, @server_heartbeat_interval)
-
       case StreamServer.heartbeat(state.stream_id) do
         :ok ->
+          Process.send_after(self(), :server_heartbeat, @server_heartbeat_interval)
           {:ok, state}
 
         {:error, reason} ->
@@ -132,8 +128,6 @@ defmodule AsciinemaWeb.StreamProducerSocket do
       {:ok, state}
     end
   end
-
-  def handle_info({:server_heartbeat, _stale_token}, state), do: {:ok, state}
 
   def handle_info(:parser_check, state) do
     if ProducerSession.parser_selected?(state.session) do
@@ -198,10 +192,9 @@ defmodule AsciinemaWeb.StreamProducerSocket do
     :ok = StreamServer.claim(state.stream_id)
 
     with :ok <- StreamServer.reset(state.stream_id, args, state.user_agent) do
-      token = make_ref()
-      Process.send_after(self(), {:server_heartbeat, token}, @server_heartbeat_interval)
+      Process.send_after(self(), :server_heartbeat, @server_heartbeat_interval)
 
-      {:ok, %{state | heartbeat_token: token}}
+      {:ok, state}
     end
   end
 

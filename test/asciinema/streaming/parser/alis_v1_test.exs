@@ -145,6 +145,25 @@ defmodule Asciinema.Streaming.Parser.AlisV1Test do
       assert result == {:error, :message_invalid}
     end
 
+    test "EOT is terminal for producer connections" do
+      init = <<0x01, encode_init(0, 0, 80, 24, nil, "")::binary>>
+
+      state =
+        new()
+        |> parse!("ALiS\x01")
+        |> parse!(init)
+        |> parse!(<<0x04>>)
+
+      for frame <- [
+            init,
+            <<"o", encode_output(1, 100_000, "hello")::binary>>,
+            <<"r", encode_resize(2, 100_000, 100, 30)::binary>>,
+            <<0x04>>
+          ] do
+        assert parse(state, frame) == {:error, :message_invalid}
+      end
+    end
+
     test "id and time" do
       result =
         new()

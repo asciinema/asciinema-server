@@ -116,8 +116,7 @@ defmodule Asciinema.Streaming.ProducerSession do
     end)
   end
 
-  defp apply_command({:init, %{term_size: {cols, rows}} = args}, %{phase: phase} = session)
-       when phase != :online do
+  defp apply_command({:init, %{term_size: {cols, rows}} = args}, %{phase: :new} = session) do
     if cols > 0 and rows > 0 and cols <= @max_cols and rows <= @max_rows do
       {:ok, [{:reset_stream, args}], %{session | phase: :online}}
     else
@@ -133,12 +132,12 @@ defmodule Asciinema.Streaming.ProducerSession do
     {:ok, [{:stream_event, :input, args}], session}
   end
 
-  defp apply_command({:resize, %{term_size: {cols, rows}} = args}, session)
+  defp apply_command({:resize, %{term_size: {cols, rows}} = args}, %{phase: :online} = session)
        when cols > 0 and rows > 0 and cols <= @max_cols and rows <= @max_rows do
     {:ok, [{:stream_event, :resize, args}], session}
   end
 
-  defp apply_command({:resize, %{term_size: size}}, _session) do
+  defp apply_command({:resize, %{term_size: size}}, %{phase: :online}) do
     {:error, {:invalid_vt_size, size}}
   end
 

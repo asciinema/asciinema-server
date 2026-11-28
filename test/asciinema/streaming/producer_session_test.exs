@@ -66,6 +66,9 @@ defmodule Asciinema.Streaming.ProducerSessionTest do
 
     refute ProducerSession.online?(session)
     assert ProducerSession.stop_on_close?(session) == false
+
+    assert {:error, {:parser, :message_invalid, {:binary, ^init}}, []} =
+             ProducerSession.receive_frame(session, {:binary, init}, 0)
   end
 
   test "invalid init dimensions error without effects" do
