@@ -5,12 +5,34 @@ defmodule Asciinema.Streaming.StreamServerTest do
   import Asciinema.Factory
   import Asciinema.StreamingTestHelpers
 
+  alias Asciinema.Asciicast.V3
   alias Asciinema.FileStore
   alias Asciinema.Streaming
   alias Asciinema.Streaming.StreamServer
   alias Asciinema.Workers.CreateStreamRecording
 
   describe "recording finalization" do
+    test "uses the normalized producer user agent" do
+      user = insert(:user, stream_recording_enabled: true)
+
+      for {user_agent, expected} <- [
+            {String.duplicate("a", 256), String.duplicate("a", 255)},
+            {"  ", nil}
+          ] do
+        stream = insert(:stream, user: user, live: true, run_token: "recording-run")
+        :ok = StreamServer.reset(stream.id, stream.run_token, reset_args(), user_agent)
+        :ok = StreamServer.event(stream.id, :output, %{id: 2, time: 5_100_000, text: "hello"})
+        :ok = StreamServer.finish(stream.id)
+
+        assert Streaming.get_stream(stream.id).user_agent == expected
+
+        assert_enqueued(
+          worker: CreateStreamRecording,
+          args: %{stream_id: stream.id, user_agent: expected}
+        )
+      end
+    end
+
     test "stages the completed capture to FileStore and enqueues CreateStreamRecording" do
       user = insert(:user, stream_recording_enabled: true)
       stream = insert(:stream, user: user, live: true, run_token: "recording-run")
@@ -83,6 +105,232 @@ defmodule Asciinema.Streaming.StreamServerTest do
     end
 
     assert Task.await(producer) == :ok
+  end
+
+  describe "reset" do
+    setup do
+      user = insert(:user, stream_recording_enabled: true)
+
+      stream =
+        insert(:stream,
+          user: user,
+          live: true,
+          run_token: "recording-run",
+          title: "Original",
+          term_bold_is_bright: true
+        )
+
+      on_exit(fn ->
+        if stream_pid(stream), do: StreamServer.stop(stream.id)
+      end)
+
+      %{stream: stream}
+    end
+
+    test "matching nonzero IDs in the same run continue the recording and time base", %{
+      stream: stream
+    } do
+      :ok = StreamServer.reset(stream.id, stream.run_token, reset_args(), "original/agent")
+      :ok = StreamServer.event(stream.id, :output, %{id: 2, time: 5_125_000, text: "before"})
+
+      args = reset_args(last_id: 2, time: 5_250_000, term_size: {100, 30}, term_init: "snapshot")
+      :ok = StreamServer.reset(stream.id, stream.run_token, args, "original/agent")
+
+      refute_enqueued(worker: CreateStreamRecording)
+
+      StreamServer.request_info(stream.id)
+      assert_receive %StreamServer.Update{event: :info, data: %{last_id: 2, term_size: {100, 30}}}
+
+      :ok = StreamServer.event(stream.id, :output, %{id: 3, time: 5_375_000, text: "after"})
+      :ok = StreamServer.stop(stream.id)
+
+      [job] = all_enqueued(worker: CreateStreamRecording)
+      path = recording_path(job)
+
+      assert Enum.to_list(V3.event_stream(path)) == [
+               {0.125, "o", "before"},
+               {0.375, "o", "after"}
+             ]
+
+      assert {:ok, %{term_cols: 80, term_rows: 24}} = V3.fetch_metadata(path)
+    end
+
+    test "a new run with matching IDs starts a separate recording and time base", %{
+      stream: stream
+    } do
+      :ok = StreamServer.reset(stream.id, stream.run_token, reset_args(), "original/agent")
+
+      assert {:ok, incoming} =
+               Streaming.update_stream(stream, %{
+                 "live" => true,
+                 "title" => "Replacement",
+                 "term_bold_is_bright" => false
+               })
+
+      :ok = StreamServer.event(stream.id, :output, %{id: 2, time: 5_100_000, text: "before"})
+      StreamServer.subscribe(stream.id, :metadata)
+
+      assert_receive %StreamServer.Update{event: :metadata, data: %{snapshot: snapshot}}, 7_000
+      assert Asciinema.Recordings.Snapshot.to_ansi(snapshot) =~ "before"
+
+      args = reset_args(last_id: 2, time: 9_000_000, term_init: "snapshot")
+      :ok = StreamServer.reset(stream.id, incoming.run_token, args, "replacement/agent")
+
+      [old_job] = all_enqueued(worker: CreateStreamRecording)
+      assert old_job.args["term_bold_is_bright"] == true
+      assert old_job.args["user_agent"] == "original/agent"
+      assert {:ok, %{title: "Original"}} = V3.fetch_metadata(recording_path(old_job))
+      assert Enum.to_list(V3.event_stream(recording_path(old_job))) == [{0.1, "o", "before"}]
+
+      :ok = StreamServer.event(stream.id, :output, %{id: 3, time: 9_100_000, text: "after"})
+      :ok = StreamServer.stop(stream.id)
+
+      [new_job] =
+        all_enqueued(worker: CreateStreamRecording)
+        |> Enum.reject(&(&1.id == old_job.id))
+
+      assert new_job.args["term_bold_is_bright"] == false
+      assert {:ok, %{title: "Replacement"}} = V3.fetch_metadata(recording_path(new_job))
+
+      assert Enum.to_list(V3.event_stream(recording_path(new_job))) == [
+               {0, "o", "snapshot"},
+               {0.1, "o", "after"}
+             ]
+    end
+
+    test "the same run with different IDs finalizes old metadata before starting a fresh recording",
+         %{stream: stream} do
+      :ok = StreamServer.reset(stream.id, stream.run_token, reset_args(), "original/agent")
+      :ok = StreamServer.event(stream.id, :output, %{id: 2, time: 5_100_000, text: "before"})
+
+      assert {:ok, _stream} =
+               Streaming.update_stream(stream, %{
+                 "title" => "Replacement",
+                 "term_bold_is_bright" => false
+               })
+
+      args = reset_args(last_id: 99, time: 9_000_000, term_size: {100, 30}, term_init: "snapshot")
+      :ok = StreamServer.reset(stream.id, stream.run_token, args, "replacement/agent")
+
+      [old_job] = all_enqueued(worker: CreateStreamRecording)
+      assert old_job.args["user_agent"] == "original/agent"
+      assert old_job.args["term_bold_is_bright"] == true
+      old_path = recording_path(old_job)
+
+      assert {:ok, %{title: "Original", term_cols: 80, term_rows: 24}} =
+               V3.fetch_metadata(old_path)
+
+      assert Enum.to_list(V3.event_stream(old_path)) == [{0.1, "o", "before"}]
+
+      :ok = StreamServer.event(stream.id, :output, %{id: 100, time: 9_100_000, text: "after"})
+      :ok = StreamServer.stop(stream.id)
+
+      [new_job] =
+        all_enqueued(worker: CreateStreamRecording)
+        |> Enum.reject(&(&1.id == old_job.id))
+
+      assert new_job.args["user_agent"] == "replacement/agent"
+      assert new_job.args["term_bold_is_bright"] == false
+      new_path = recording_path(new_job)
+      assert new_path != old_path
+
+      assert {:ok, %{title: "Replacement", term_cols: 100, term_rows: 30}} =
+               V3.fetch_metadata(new_path)
+
+      assert Enum.to_list(V3.event_stream(new_path)) == [
+               {0, "o", "snapshot"},
+               {0.1, "o", "after"}
+             ]
+    end
+
+    test "the first zero-ID reset preserves initial silence", %{stream: stream} do
+      :ok =
+        StreamServer.reset(stream.id, stream.run_token, reset_args(last_id: 0), "test/agent")
+
+      :ok = StreamServer.event(stream.id, :output, %{id: 1, time: 5_100_000, text: "after"})
+      :ok = StreamServer.stop(stream.id)
+
+      [job] = all_enqueued(worker: CreateStreamRecording)
+      assert Enum.to_list(V3.event_stream(recording_path(job))) == [{5.1, "o", "after"}]
+    end
+
+    test "matching zero IDs restart the recording at the incoming Init time", %{
+      stream: stream
+    } do
+      args = reset_args(last_id: 0)
+      :ok = StreamServer.reset(stream.id, stream.run_token, args, "test/agent")
+
+      args = reset_args(last_id: 0, time: 7_000_000, term_init: "snapshot")
+      :ok = StreamServer.reset(stream.id, stream.run_token, args, "test/agent")
+
+      [old_job] = all_enqueued(worker: CreateStreamRecording)
+      assert Enum.to_list(V3.event_stream(recording_path(old_job))) == []
+
+      :ok = StreamServer.event(stream.id, :output, %{id: 1, time: 7_100_000, text: "after"})
+      :ok = StreamServer.stop(stream.id)
+
+      [new_job] =
+        all_enqueued(worker: CreateStreamRecording)
+        |> Enum.reject(&(&1.id == old_job.id))
+
+      assert Enum.to_list(V3.event_stream(recording_path(new_job))) == [
+               {0, "o", "snapshot"},
+               {0.1, "o", "after"}
+             ]
+    end
+
+    test "a rejected reset under an earlier run does not affect the first accepted time base", %{
+      stream: stream
+    } do
+      args = reset_args(last_id: 0)
+
+      assert {:error, :invalid_run_token} =
+               StreamServer.reset(stream.id, "invalid-run", args, "rejected/agent")
+
+      pid = stream_pid(stream)
+      refute_enqueued(worker: CreateStreamRecording)
+      assert {:ok, incoming} = Streaming.update_stream(stream, %{"live" => true})
+      assert incoming.run_token != stream.run_token
+
+      :ok = StreamServer.reset(stream.id, incoming.run_token, args, "accepted/agent")
+      assert stream_pid(stream) == pid
+      :ok = StreamServer.event(stream.id, :output, %{id: 1, time: 5_100_000, text: "after"})
+      :ok = StreamServer.stop(stream.id)
+
+      [job] = all_enqueued(worker: CreateStreamRecording)
+      assert Enum.to_list(V3.event_stream(recording_path(job))) == [{5.1, "o", "after"}]
+    end
+
+    test "a rejected reset leaves the current recording and producer metadata intact", %{
+      stream: stream
+    } do
+      :ok = StreamServer.reset(stream.id, stream.run_token, reset_args(), "original/agent")
+      :ok = StreamServer.event(stream.id, :output, %{id: 2, time: 5_100_000, text: "before"})
+      StreamServer.subscribe(stream.id, :reset)
+
+      assert {:error, :invalid_run_token} =
+               StreamServer.reset(
+                 stream.id,
+                 "invalid-run",
+                 reset_args(time: 9_000_000),
+                 "replacement/agent"
+               )
+
+      refute_enqueued(worker: CreateStreamRecording)
+      refute_receive %StreamServer.Update{event: :reset}
+      assert Streaming.get_stream(stream.id).user_agent == "original/agent"
+
+      :ok = StreamServer.event(stream.id, :output, %{id: 3, time: 5_200_000, text: "after"})
+      :ok = StreamServer.stop(stream.id)
+
+      [job] = all_enqueued(worker: CreateStreamRecording)
+      assert job.args["user_agent"] == "original/agent"
+
+      assert Enum.to_list(V3.event_stream(recording_path(job))) == [
+               {0.1, "o", "before"},
+               {0.2, "o", "after"}
+             ]
+    end
   end
 
   test "an unowned server timeout leaves a newly admitted run live" do
@@ -355,6 +603,11 @@ defmodule Asciinema.Streaming.StreamServerTest do
 
   defp stream_pid(stream) do
     GenServer.whereis({:via, Horde.Registry, {Asciinema.Streaming.StreamRegistry, stream.id}})
+  end
+
+  defp recording_path(job) do
+    "file://" <> path = FileStore.uri(job.args["file_store_path"])
+    path
   end
 
   defp file_in_store?(path) do

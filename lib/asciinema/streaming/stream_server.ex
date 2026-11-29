@@ -89,9 +89,9 @@ defmodule Asciinema.Streaming.StreamServer do
       base_stream_time: 0,
       last_stream_time: nil,
       last_event_time: nil,
-      user_agent: nil,
       path: nil,
       writer: nil,
+      recording_metadata: nil,
       shutdown_timer: nil,
       viewer_count: ViewerTracker.count(stream.id)
     }
@@ -109,11 +109,17 @@ defmodule Asciinema.Streaming.StreamServer do
 
     case Streaming.reset_stream(state.stream_id, run_token, fields) do
       {:ok, stream} ->
-        same_position? =
-          run_token == state.run_token and last_id == state.last_event_id
+        continue_recording? =
+          last_id != 0 and run_token == state.run_token and last_id == state.last_event_id
 
-        continue_recording? = same_position? and last_id != 0
-        base_stream_time = if same_position?, do: state.base_stream_time, else: time
+        base_stream_time =
+          cond do
+            continue_recording? -> state.base_stream_time
+            is_nil(state.producer) and last_id == 0 -> 0
+            true -> time
+          end
+
+        state = if continue_recording?, do: state, else: end_recording(state)
 
         state =
           %{
@@ -122,7 +128,6 @@ defmodule Asciinema.Streaming.StreamServer do
               producer: pid,
               run_token: run_token,
               theme: theme,
-              user_agent: user_agent,
               base_stream_time: base_stream_time,
               last_event_id: last_id
           }
@@ -133,9 +138,7 @@ defmodule Asciinema.Streaming.StreamServer do
           if continue_recording? do
             state
           else
-            state
-            |> end_recording()
-            |> start_recording(cols, rows, args[:term_init], theme)
+            start_recording(state, cols, rows, args[:term_init], theme)
           end
 
         state = reschedule_shutdown(state)
@@ -397,20 +400,16 @@ defmodule Asciinema.Streaming.StreamServer do
         )
     end
 
-    %{state | path: nil, writer: nil}
+    %{state | path: nil, writer: nil, recording_metadata: nil}
   end
 
   defp enqueue_finalization(state, file_store_path) do
-    %{
+    Map.merge(state.recording_metadata, %{
       user_id: state.stream.user_id,
       stream_id: state.stream_id,
       file_store_path: file_store_path,
-      user_agent: state.user_agent,
-      term_bold_is_bright: state.stream.term_bold_is_bright,
-      term_adaptive_palette: state.stream.term_adaptive_palette,
-      term_cursor_mode: state.stream.term_cursor_mode,
-      keystroke_overlay: state.stream.keystroke_overlay
-    }
+      user_agent: state.stream.user_agent
+    })
     |> CreateStreamRecording.new()
     |> Oban.insert!()
   end
@@ -445,13 +444,23 @@ defmodule Asciinema.Streaming.StreamServer do
         timestamp: timestamp
       )
 
-    if term_init in [nil, ""] do
-      %{state | path: path, writer: writer}
-    else
-      {:ok, writer} = V3.write_event(writer, 0, "o", term_init)
+    writer =
+      if term_init in [nil, ""] do
+        writer
+      else
+        {:ok, writer} = V3.write_event(writer, 0, "o", term_init)
+        writer
+      end
 
-      %{state | path: path, writer: writer}
-    end
+    metadata =
+      Map.take(state.stream, [
+        :term_bold_is_bright,
+        :term_adaptive_palette,
+        :term_cursor_mode,
+        :keystroke_overlay
+      ])
+
+    %{state | path: path, writer: writer, recording_metadata: metadata}
   end
 
   defp write_asciicast_event(%{writer: nil} = state, _time, _type, _data), do: state
