@@ -716,17 +716,23 @@ defmodule Asciinema.Streaming do
   def delete_stream(stream), do: Repo.delete(stream)
 
   @doc """
-  Attempts to stop the GenServer driving a live stream. Returns `:ok` on
-  success, `{:error, :not_running}` if no server is registered for the stream.
+  Revokes the stream's current admission and stops its broadcaster, if present.
+  Succeeds even when the stream is already offline or revoked.
   """
   def disconnect_stream(%Stream{id: id}) do
+    from(s in Stream, where: s.id == ^id)
+    |> Repo.update_all(
+      set: [live: false, run_token: nil, current_viewer_count: 0, updated_at: now()]
+    )
+
     try do
       StreamServer.stop(id, :shutdown)
-      :ok
     catch
-      :exit, {:noproc, _} -> {:error, :not_running}
-      :exit, :noproc -> {:error, :not_running}
+      :exit, {reason, _} when reason in [:noproc, :normal, :shutdown] -> :ok
+      :exit, :noproc -> :ok
     end
+
+    :ok
   end
 
   def delete_streams(%{streams: _} = owner) do

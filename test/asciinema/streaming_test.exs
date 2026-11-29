@@ -944,10 +944,37 @@ defmodule Asciinema.StreamingTest do
   end
 
   describe "disconnect_stream/1" do
-    test "returns {:error, :not_running} when the GenServer isn't started" do
+    test "succeeds repeatedly when there is no run to revoke" do
       stream = insert(:stream)
 
-      assert {:error, :not_running} = Streaming.disconnect_stream(stream)
+      assert :ok = Streaming.disconnect_stream(stream)
+      assert :ok = Streaming.disconnect_stream(stream)
+    end
+
+    test "revokes an expired run even when there is no stream server" do
+      stream = insert(:stream, live: false, run_token: "old-run")
+
+      assert :ok = Streaming.disconnect_stream(stream)
+      assert %{live: false, run_token: nil} = Streaming.get_stream(stream.id)
+
+      assert {:error, :invalid_run_token} =
+               Streaming.reset_stream(stream.id, stream.run_token, [])
+
+      assert {:error, :run_superseded} =
+               Streaming.update_stream(stream, %{"live" => true, "run_token" => stream.run_token})
+
+      assert {:ok, %{live: true, run_token: new_token}} =
+               Streaming.update_stream(stream, %{"live" => true})
+
+      assert is_binary(new_token) and new_token != stream.run_token
+    end
+
+    test "revokes the current admission even when supplied a stale stream" do
+      stream = insert(:stream, live: true, run_token: "old-run")
+      assert {:ok, _new_run} = Streaming.update_stream(stream, %{"live" => true})
+
+      assert :ok = Streaming.disconnect_stream(stream)
+      assert %{live: false, run_token: nil} = Streaming.get_stream(stream.id)
     end
   end
 

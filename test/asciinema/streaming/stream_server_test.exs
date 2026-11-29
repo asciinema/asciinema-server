@@ -93,6 +93,38 @@ defmodule Asciinema.Streaming.StreamServerTest do
     StreamServer.stop(stream.id)
   end
 
+  describe "disconnecting a stream" do
+    test "revocation marks the stream offline and stops the stream server" do
+      stream = insert(:stream, live: true, run_token: "run", current_viewer_count: 3)
+      {:ok, pid} = StreamSupervisor.start_child(stream.id)
+      ref = Process.monitor(pid)
+
+      assert :ok = Streaming.disconnect_stream(stream)
+
+      assert %{live: false, run_token: nil, current_viewer_count: 0} =
+               Streaming.get_stream(stream.id)
+
+      assert_receive {:DOWN, ^ref, :process, ^pid, :shutdown}, 2_000
+    end
+
+    test "revokes pending admission and stops a different active run" do
+      stream = insert(:stream, live: true, run_token: "active-run")
+      {:ok, pid} = StreamSupervisor.start_child(stream.id)
+      ref = Process.monitor(pid)
+      :ok = StreamServer.reset(stream.id, stream.run_token, reset_args(), "agent")
+      assert {:ok, pending} = Streaming.update_stream(stream, %{"live" => true})
+      assert pending.run_token != stream.run_token
+
+      assert :ok = Streaming.disconnect_stream(pending)
+      assert_receive {:DOWN, ^ref, :process, ^pid, :shutdown}, 2_000
+      assert %{live: false, run_token: nil} = Streaming.get_stream(stream.id)
+      assert :ok = Streaming.disconnect_stream(pending)
+
+      assert {:error, :run_superseded} =
+               Streaming.update_stream(stream, %{"live" => true, "run_token" => pending.run_token})
+    end
+  end
+
   describe "terminate/2" do
     test "terminates cleanly when the stream row was deleted while running" do
       stream = insert(:stream, live: true, run_token: "run")

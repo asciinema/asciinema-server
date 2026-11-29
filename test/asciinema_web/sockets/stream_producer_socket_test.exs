@@ -102,6 +102,15 @@ defmodule AsciinemaWeb.StreamProducerSocketTest do
       end
     end
 
+    test "rejects a run token revoked before Init" do
+      {stream, state} = open_socket()
+      {:ok, state} = handle(state, @magic)
+      assert :ok = Streaming.disconnect_stream(stream)
+
+      assert {:stop, :invalid_run_token, {4002, "invalid run token"}, ^state} =
+               handle(state, init_frame())
+    end
+
     test "closes when the stream is not found" do
       assert {:stop, :stream_not_found, {4040, "stream not found"}, _} =
                StreamProducerSocket.init(socket_params("nope", "unknown-run"))

@@ -38,7 +38,7 @@ defmodule AsciinemaWeb.Api.StreamJSON do
         %{type: "access_denied", message: "You don't have access to this stream"}
 
       :run_superseded ->
-        %{type: "run_superseded", message: "A newer session has taken over this stream"}
+        %{type: "run_superseded", message: "This stream run is no longer valid"}
 
       :resume_requires_update ->
         %{type: "validation_failed", message: "Use PATCH to resume a stream run"}

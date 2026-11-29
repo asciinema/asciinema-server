@@ -110,16 +110,10 @@ defmodule AsciinemaAdmin.StreamController do
   def disconnect(conn, %{"id" => id}) do
     stream = Streaming.get_stream!(id)
 
-    case Streaming.disconnect_stream(stream) do
-      :ok ->
-        conn
-        |> put_flash(:info, "Stream disconnected.")
-        |> redirect(to: ~p"/admin/streams/#{stream.id}")
+    :ok = Streaming.disconnect_stream(stream)
 
-      {:error, :not_running} ->
-        conn
-        |> put_flash(:info, "Stream was not running.")
-        |> redirect(to: ~p"/admin/streams/#{stream.id}")
-    end
+    conn
+    |> put_flash(:info, "Stream disconnected.")
+    |> redirect(to: ~p"/admin/streams/#{stream.id}")
   end
 end
