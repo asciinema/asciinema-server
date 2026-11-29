@@ -10,18 +10,16 @@ defmodule Asciinema.Streaming.Parser.Raw do
   def parse({_type, text}, %{first: true} = state, now_us) do
     size = size_from_resize_seq(text) || size_from_script_start_message(text) || @default_size
 
-    commands = [
-      init: %{last_id: state.last_event_id, time: 0, term_size: size, term_init: text}
-    ]
+    command = {:init, %{last_id: state.last_event_id, time: 0, term_size: size, term_init: text}}
 
-    {:ok, commands, %{state | first: false, start_time: now_us}}
+    {:ok, command, %{state | first: false, start_time: now_us}}
   end
 
   def parse({_type, text}, state, now_us) do
     {id, state} = get_next_id(state)
     time = now_us - state.start_time
 
-    {:ok, [output: %{id: id, time: time, text: text}], state}
+    {:ok, {:output, %{id: id, time: time, text: text}}, state}
   end
 
   def supported_commands, do: [:init, :output]

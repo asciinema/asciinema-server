@@ -24,7 +24,8 @@ defmodule Asciinema.Streaming.Parser.AlisV1Test do
         |> parse(<<0x01, encode_init(0, 0, 80, 24, nil, "")::binary>>)
 
       assert {:ok,
-              [init: %{last_id: 0, time: 0, term_size: {80, 24}, term_init: "", term_theme: nil}],
+              {:init,
+               %{last_id: 0, time: 0, term_size: {80, 24}, term_init: "", term_theme: nil}},
               _state} = result
     end
 
@@ -60,15 +61,14 @@ defmodule Asciinema.Streaming.Parser.AlisV1Test do
         |> parse(<<0x01, encode_init(0, 0, 20, 5, theme, "")::binary>>)
 
       assert {:ok,
-              [
-                init: %{
-                  last_id: 0,
-                  time: 0,
-                  term_size: {20, 5},
-                  term_init: "",
-                  term_theme: ^theme
-                }
-              ], _state} = result
+              {:init,
+               %{
+                 last_id: 0,
+                 time: 0,
+                 term_size: {20, 5},
+                 term_init: "",
+                 term_theme: ^theme
+               }}, _state} = result
     end
 
     test "output" do
@@ -78,7 +78,7 @@ defmodule Asciinema.Streaming.Parser.AlisV1Test do
         |> parse!(<<0x01, encode_init(0, 0, 80, 24, nil, "")::binary>>)
         |> parse(<<"o", encode_output(1, 100_000, "hello")::binary>>)
 
-      assert {:ok, [output: %{id: 1, time: 100_000, text: "hello"}], _state} = result
+      assert {:ok, {:output, %{id: 1, time: 100_000, text: "hello"}}, _state} = result
     end
 
     test "input" do
@@ -88,7 +88,7 @@ defmodule Asciinema.Streaming.Parser.AlisV1Test do
         |> parse!(<<0x01, encode_init(0, 0, 80, 24, nil, "")::binary>>)
         |> parse(<<"i", encode_input(1, 100_000, "h")::binary>>)
 
-      assert {:ok, [input: %{id: 1, time: 100_000, text: "h"}], _state} = result
+      assert {:ok, {:input, %{id: 1, time: 100_000, text: "h"}}, _state} = result
     end
 
     test "resize" do
@@ -98,7 +98,7 @@ defmodule Asciinema.Streaming.Parser.AlisV1Test do
         |> parse!(<<0x01, encode_init(0, 0, 80, 24, nil, "")::binary>>)
         |> parse(<<"r", encode_resize(1, 100_000, 120, 30)::binary>>)
 
-      assert {:ok, [resize: %{id: 1, time: 100_000, term_size: {120, 30}}], _state} = result
+      assert {:ok, {:resize, %{id: 1, time: 100_000, term_size: {120, 30}}}, _state} = result
     end
 
     test "marker" do
@@ -108,7 +108,7 @@ defmodule Asciinema.Streaming.Parser.AlisV1Test do
         |> parse!(<<0x01, encode_init(0, 0, 80, 24, nil, "")::binary>>)
         |> parse(<<"m", encode_marker(1, 100_000, "intro")::binary>>)
 
-      assert {:ok, [marker: %{id: 1, time: 100_000, label: "intro"}], _state} = result
+      assert {:ok, {:marker, %{id: 1, time: 100_000, label: "intro"}}, _state} = result
     end
 
     test "exit" do
@@ -118,7 +118,7 @@ defmodule Asciinema.Streaming.Parser.AlisV1Test do
         |> parse!(<<0x01, encode_init(0, 0, 80, 24, nil, "")::binary>>)
         |> parse(<<"x", encode_exit(1, 100_000, 0)::binary>>)
 
-      assert {:ok, [exit: %{id: 1, time: 100_000, status: 0}], _state} = result
+      assert {:ok, {:exit, %{id: 1, time: 100_000, status: 0}}, _state} = result
     end
 
     test "eot" do
@@ -130,7 +130,7 @@ defmodule Asciinema.Streaming.Parser.AlisV1Test do
           |> parse!(<<0x01, encode_init(0, 0, 80, 24, nil, "")::binary>>)
           |> parse(eot_frame)
 
-        assert {:ok, [eot: data], _state} = result
+        assert {:ok, {:eot, data}, _state} = result
         assert data == %{}
       end
     end
@@ -174,7 +174,7 @@ defmodule Asciinema.Streaming.Parser.AlisV1Test do
         |> parse!(<<"r", encode_resize(3, 300_000, 120, 30)::binary>>)
         |> parse(<<"m", encode_marker(4, 400_000, "intro")::binary>>)
 
-      assert {:ok, [marker: %{id: 4, time: 1_000_000, label: "intro"}], _state} = result
+      assert {:ok, {:marker, %{id: 4, time: 1_000_000, label: "intro"}}, _state} = result
     end
   end
 
@@ -185,7 +185,7 @@ defmodule Asciinema.Streaming.Parser.AlisV1Test do
   end
 
   defp parse!(state, binary) do
-    {:ok, _actions, state} = AlisV1.parse({:binary, binary}, state, 0)
+    {:ok, _command, state} = AlisV1.parse({:binary, binary}, state, 0)
     state
   end
 

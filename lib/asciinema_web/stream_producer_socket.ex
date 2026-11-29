@@ -88,9 +88,9 @@ defmodule AsciinemaWeb.StreamProducerSocket do
 
     # drain the budget first: over-budget frames are rejected before parsing
     with {:ok, session} <- ProducerSession.drain_bucket(state.session, byte_size(payload)),
-         {:ok, effects, session} <- ProducerSession.receive_frame(session, frame, now),
+         {:ok, effect, session} <- ProducerSession.receive_frame(session, frame, now),
          :ok <- log_detection(newly_detected, session, state),
-         :ok <- execute_effects(effects, %{state | session: session}) do
+         :ok <- execute_effect(effect, %{state | session: session}) do
       # the pending session is committed only on full success
       {:ok, %{state | session: session}}
     else
@@ -168,14 +168,7 @@ defmodule AsciinemaWeb.StreamProducerSocket do
 
   # Effect execution
 
-  defp execute_effects(effects, state) do
-    Enum.reduce_while(effects, :ok, fn effect, :ok ->
-      case execute_effect(effect, state) do
-        :ok -> {:cont, :ok}
-        {:error, reason} -> {:halt, {:error, reason}}
-      end
-    end)
-  end
+  defp execute_effect(nil, _state), do: :ok
 
   defp execute_effect({:reset_stream, args}, state) do
     %{term_size: {cols, rows}, time: time} = args

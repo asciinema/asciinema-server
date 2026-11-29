@@ -8,7 +8,7 @@ defmodule Asciinema.Streaming.Parser do
   @callback name() :: binary
   @callback init() :: term
   @callback parse(frame :: {:text | :binary, binary}, state :: term, now_us :: integer) ::
-              {:ok, [{atom, term}], term} | {:error, term}
+              {:ok, {atom, term} | nil, term} | {:error, term}
   @callback supported_commands() :: [atom]
 
   defstruct [:impl, :state]
@@ -44,8 +44,8 @@ defmodule Asciinema.Streaming.Parser do
   def supports?(%__MODULE__{impl: impl}, command), do: command in impl.supported_commands()
 
   def parse(%__MODULE__{impl: impl, state: state} = parser, frame, now_us) do
-    with {:ok, commands, new_state} <- impl.parse(frame, state, now_us) do
-      {:ok, commands, %{parser | state: new_state}}
+    with {:ok, command, new_state} <- impl.parse(frame, state, now_us) do
+      {:ok, command, %{parser | state: new_state}}
     end
   end
 end

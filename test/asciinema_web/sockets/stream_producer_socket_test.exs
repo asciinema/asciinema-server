@@ -444,15 +444,19 @@ defmodule AsciinemaWeb.StreamProducerSocketTest do
                handle(state, "ALiS\x02 with some padding")
     end
 
-    test "an over-budget first frame is rejected before protocol detection" do
-      AppEnv.put(:stream_producer_bucket_size, 3)
+    test "an over-budget first frame is rejected before parsing and validation" do
       {stream, state} = open_socket(protocol: nil)
+      header = Jason.encode!(%{version: 2, width: 0, height: 24})
 
-      assert {:stop, :bandwidth_exceeded, {4004, _}, _} =
-               handle(state, "some long raw terminal output")
+      assert {:stop, :invalid_terminal_size, {4003, _}, ^state} =
+               StreamProducerSocket.handle_in({header, opcode: :text}, state)
 
-      # no parsing happened: the protocol was never detected or persisted
-      assert Streaming.get_stream(stream.id).protocol == nil
+      AppEnv.put(:stream_producer_bucket_size, 3)
+      {_, state} = open_socket(stream: stream, protocol: nil)
+
+      # The same invalid header must hit the byte budget before dimension validation.
+      assert {:stop, :bandwidth_exceeded, {4004, _}, ^state} =
+               StreamProducerSocket.handle_in({header, opcode: :text}, state)
     end
   end
 

@@ -1,13 +1,13 @@
 defmodule Asciinema.Streaming.ProducerSession do
-  # Pure per-connection protocol state for a stream producer. Side effects
-  # are returned as data for the socket to execute:
+  # Pure per-connection protocol state for a stream producer. Each frame returns
+  # one effect (or nil) for the socket to execute:
   #
   #   {:reset_stream, args}        - ensure the stream server and reset it
   #   {:stream_event, type, args}  - forward an event to the stream server
   #   :stop_stream                 - stop the stream server
   #
   # The session returned by receive_frame/3 is pending: the caller commits it
-  # only after the effects succeed, so a failure cannot leave it online.
+  # only after the effect succeeds, so a failure cannot leave it online.
 
   alias Asciinema.Streaming.Parser
 
@@ -28,7 +28,7 @@ defmodule Asciinema.Streaming.ProducerSession do
 
   @doc """
   Runs one incoming frame through parser selection, parsing, and command
-  validation. Returns effects in execution order and the pending session,
+  validation. Returns an effect (or `nil`) and the pending session,
   or `{:error, reason}`.
   """
   def receive_frame(session, frame, now_us)
@@ -83,8 +83,8 @@ defmodule Asciinema.Streaming.ProducerSession do
   end
 
   defp do_receive_frame(session, frame, now_us) do
-    with {:ok, commands, parser} <- run_parser(session.parser, frame, now_us) do
-      apply_commands(commands, %{session | parser: parser})
+    with {:ok, command, parser} <- run_parser(session.parser, frame, now_us) do
+      apply_command(command, %{session | parser: parser})
     end
   end
 
@@ -94,34 +94,27 @@ defmodule Asciinema.Streaming.ProducerSession do
     end
   end
 
-  defp apply_commands(commands, session) do
-    Enum.reduce_while(commands, {:ok, [], session}, fn command, {:ok, effects, session} ->
-      case apply_command(command, session) do
-        {:ok, new_effects, session} -> {:cont, {:ok, effects ++ new_effects, session}}
-        {:error, reason} -> {:halt, {:error, reason}}
-      end
-    end)
-  end
+  defp apply_command(nil, session), do: {:ok, nil, session}
 
   defp apply_command({:init, %{term_size: {cols, rows}} = args}, %{phase: :new} = session) do
     if cols > 0 and rows > 0 and cols <= @max_cols and rows <= @max_rows do
-      {:ok, [{:reset_stream, args}], %{session | phase: :online}}
+      {:ok, {:reset_stream, args}, %{session | phase: :online}}
     else
       {:error, {:invalid_vt_size, {cols, rows}}}
     end
   end
 
   defp apply_command({:output, args}, %{phase: :online} = session) do
-    {:ok, [{:stream_event, :output, args}], session}
+    {:ok, {:stream_event, :output, args}, session}
   end
 
   defp apply_command({:input, args}, %{phase: :online} = session) do
-    {:ok, [{:stream_event, :input, args}], session}
+    {:ok, {:stream_event, :input, args}, session}
   end
 
   defp apply_command({:resize, %{term_size: {cols, rows}} = args}, %{phase: :online} = session)
        when cols > 0 and rows > 0 and cols <= @max_cols and rows <= @max_rows do
-    {:ok, [{:stream_event, :resize, args}], session}
+    {:ok, {:stream_event, :resize, args}, session}
   end
 
   defp apply_command({:resize, %{term_size: size}}, %{phase: :online}) do
@@ -129,15 +122,15 @@ defmodule Asciinema.Streaming.ProducerSession do
   end
 
   defp apply_command({:marker, args}, %{phase: :online} = session) do
-    {:ok, [{:stream_event, :marker, args}], session}
+    {:ok, {:stream_event, :marker, args}, session}
   end
 
   defp apply_command({:exit, args}, %{phase: :online} = session) do
-    {:ok, [{:stream_event, :exit, args}], %{session | stop_on_close: true}}
+    {:ok, {:stream_event, :exit, args}, %{session | stop_on_close: true}}
   end
 
   defp apply_command({:eot, _args}, %{phase: :online} = session) do
-    {:ok, [:stop_stream], %{session | phase: :eot, stop_on_close: false}}
+    {:ok, :stop_stream, %{session | phase: :eot, stop_on_close: false}}
   end
 
   # a valid command in the wrong phase closes instead of crashing the socket

@@ -25,42 +25,41 @@ defmodule Asciinema.Streaming.ProducerSessionTest do
   test "the first frame auto-detects and parses in one go" do
     session = ProducerSession.new(nil, @bucket_opts)
 
-    assert {:ok, effects, session} =
+    assert {:ok, {:reset_stream, %{term_size: {80, 24}}}, session} =
              ProducerSession.receive_frame(session, {:binary, "raw output"}, 42)
 
-    assert [{:reset_stream, %{term_size: {80, 24}}}] = effects
     assert ProducerSession.parser_name(session) == "raw"
     assert ProducerSession.online?(session)
     # raw has no EOT, so the server is stopped on disconnect
     assert ProducerSession.stop_on_close?(session) == true
   end
 
-  test "the ALIS lifecycle produces effects in order with absolute times" do
+  test "the ALIS lifecycle produces one effect per command with absolute times" do
     session = ProducerSession.new("v1.alis", @bucket_opts)
 
-    assert {:ok, [], session} = ProducerSession.receive_frame(session, {:binary, @magic}, 0)
+    assert {:ok, nil, session} = ProducerSession.receive_frame(session, {:binary, @magic}, 0)
 
     init = Alis.V1.encode_frame({:init, %{last_id: 0, time: 500, term_size: {80, 24}}})
 
-    assert {:ok, [{:reset_stream, %{time: 500}}], session} =
+    assert {:ok, {:reset_stream, %{time: 500}}, session} =
              ProducerSession.receive_frame(session, {:binary, init}, 0)
 
     assert ProducerSession.online?(session)
 
     output = Alis.V1.encode_frame({:output, %{id: 1, rel_time: 100, text: "hi"}})
 
-    assert {:ok, [{:stream_event, :output, %{id: 1, time: 600, text: "hi"}}], session} =
+    assert {:ok, {:stream_event, :output, %{id: 1, time: 600, text: "hi"}}, session} =
              ProducerSession.receive_frame(session, {:binary, output}, 0)
 
     exit_frame = Alis.V1.encode_frame({:exit, %{id: 2, rel_time: 1, status: 0}})
 
-    assert {:ok, [{:stream_event, :exit, _}], session} =
+    assert {:ok, {:stream_event, :exit, _}, session} =
              ProducerSession.receive_frame(session, {:binary, exit_frame}, 0)
 
     assert ProducerSession.stop_on_close?(session) == true
 
     # legacy id + time EOT, as the CLI emits it
-    assert {:ok, [:stop_stream], session} =
+    assert {:ok, :stop_stream, session} =
              ProducerSession.receive_frame(session, {:binary, <<4, 3, 50>>}, 0)
 
     refute ProducerSession.online?(session)
@@ -72,7 +71,7 @@ defmodule Asciinema.Streaming.ProducerSessionTest do
 
   test "invalid init dimensions error without effects" do
     session = ProducerSession.new("v1.alis", @bucket_opts)
-    {:ok, [], session} = ProducerSession.receive_frame(session, {:binary, @magic}, 0)
+    {:ok, nil, session} = ProducerSession.receive_frame(session, {:binary, @magic}, 0)
 
     init = Alis.V1.encode_frame({:init, %{last_id: 0, time: 0, term_size: {0, 24}}})
 
@@ -87,7 +86,7 @@ defmodule Asciinema.Streaming.ProducerSessionTest do
 
   test "a valid command in the wrong phase errors instead of raising" do
     session = ProducerSession.new("v1.alis", @bucket_opts)
-    {:ok, [], session} = ProducerSession.receive_frame(session, {:binary, @magic}, 0)
+    {:ok, nil, session} = ProducerSession.receive_frame(session, {:binary, @magic}, 0)
 
     # legacy EOT is accepted by the parser in its :init phase, but the
     # session is still in :new

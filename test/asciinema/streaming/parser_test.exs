@@ -22,10 +22,10 @@ defmodule Asciinema.Streaming.ParserTest do
     test "delegates parsing and retains updated parser state" do
       parser = Parser.new("raw")
 
-      assert {:ok, [init: %{term_init: "hello"}], parser} =
+      assert {:ok, {:init, %{term_init: "hello"}}, parser} =
                Parser.parse(parser, {:binary, "hello"}, 1_000)
 
-      assert {:ok, [output: %{id: 1, time: 500, text: " world"}], _parser} =
+      assert {:ok, {:output, %{id: 1, time: 500, text: " world"}}, _parser} =
                Parser.parse(parser, {:binary, " world"}, 1_500)
     end
   end

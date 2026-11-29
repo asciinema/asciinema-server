@@ -14,7 +14,7 @@ defmodule Asciinema.Streaming.Parser.AlisV1 do
   def init, do: %{status: :new, time_offset: 0}
 
   def parse({:binary, "ALiS\x01"}, %{status: :new} = state, _now_us) do
-    {:ok, [], %{state | status: :init}}
+    {:ok, nil, %{state | status: :init}}
   end
 
   def parse({:binary, "ALiS" <> rest}, %{status: :new}, _now_us) do
@@ -23,7 +23,7 @@ defmodule Asciinema.Streaming.Parser.AlisV1 do
 
   def parse({:binary, <<0x01::8, _::binary>> = frame}, %{status: :init} = state, _now_us) do
     with {:ok, {:init, init}} <- Alis.V1.decode_frame(frame) do
-      {:ok, [init: init], %{state | status: :online, time_offset: init.time}}
+      {:ok, {:init, init}, %{state | status: :online, time_offset: init.time}}
     end
   end
 
@@ -32,14 +32,14 @@ defmodule Asciinema.Streaming.Parser.AlisV1 do
     with {:ok, {event, data}} <- Alis.V1.decode_frame(frame) do
       {time, data} = absolutize(data, state.time_offset)
 
-      {:ok, [{event, data}], %{state | time_offset: time}}
+      {:ok, {event, data}, %{state | time_offset: time}}
     end
   end
 
   def parse({:binary, <<0x04::8, _::binary>> = frame}, %{status: status} = state, _now_us)
       when status in [:init, :online] do
     with {:ok, {:eot, data}} <- Alis.V1.decode_frame(frame) do
-      {:ok, [eot: data], %{state | status: :eot}}
+      {:ok, {:eot, data}, %{state | status: :eot}}
     end
   end
 
