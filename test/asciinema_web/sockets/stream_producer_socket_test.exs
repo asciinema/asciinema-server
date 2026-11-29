@@ -12,7 +12,7 @@ defmodule AsciinemaWeb.StreamProducerSocketTest do
   alias Asciinema.AppEnv
   alias Asciinema.Leb128
   alias Asciinema.Streaming
-  alias Asciinema.Streaming.{Alis, StreamServer, StreamSupervisor}
+  alias Asciinema.Streaming.{Alis, StreamServer}
   alias AsciinemaWeb.{StreamConsumerSocket, StreamProducerSocket}
 
   @magic "ALiS\x01"
@@ -67,10 +67,7 @@ defmodule AsciinemaWeb.StreamProducerSocketTest do
       StreamServer.subscribe(id, :output)
 
       on_exit(fn ->
-        if pid =
-             GenServer.whereis({:via, Horde.Registry, {Asciinema.Streaming.StreamRegistry, id}}) do
-          GenServer.stop(pid)
-        end
+        if stream_pid(stream), do: StreamServer.stop(stream.id)
       end)
 
       conn =
@@ -92,8 +89,7 @@ defmodule AsciinemaWeb.StreamProducerSocketTest do
       stream = insert(:stream, live: true, run_token: "current-run")
 
       for run_token <- [nil, "old-run"] do
-        assert {:ok, state} =
-                 StreamProducerSocket.init(socket_params(stream.producer_token, run_token))
+        {_, state} = open_socket(stream: stream, run_token: run_token)
 
         {:ok, state} = handle(state, @magic)
 
@@ -295,7 +291,7 @@ defmodule AsciinemaWeb.StreamProducerSocketTest do
       StreamServer.subscribe(stream.id, :output)
       {:ok, state} = handle(state, @magic)
       {:ok, state} = handle(state, init_frame())
-      {:ok, pid} = StreamSupervisor.ensure_child(stream.id)
+      pid = stream_pid(stream)
       ref = Process.monitor(pid)
 
       Process.exit(pid, :kill)
@@ -497,6 +493,10 @@ defmodule AsciinemaWeb.StreamProducerSocketTest do
 
   # Helpers
 
+  defp stream_pid(stream) do
+    GenServer.whereis({:via, Horde.Registry, {Asciinema.Streaming.StreamRegistry, stream.id}})
+  end
+
   defp build_upgrade_request(producer_token, headers) do
     build_websocket_request("/ws/S/#{producer_token}", headers)
   end
@@ -538,9 +538,13 @@ defmodule AsciinemaWeb.StreamProducerSocketTest do
     stream =
       Keyword.get_lazy(opts, :stream, fn -> insert(:stream, live: true, run_token: "run") end)
 
+    on_exit({:stream, stream.id}, fn ->
+      if stream_pid(stream), do: StreamServer.stop(stream.id)
+    end)
+
     {:ok, state} =
       StreamProducerSocket.init(%{
-        socket_params(stream.producer_token, stream.run_token)
+        socket_params(stream.producer_token, Keyword.get(opts, :run_token, stream.run_token))
         | protocol: protocol
       })
 

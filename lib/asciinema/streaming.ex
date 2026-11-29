@@ -7,7 +7,16 @@ defmodule Asciinema.Streaming do
 
   defdelegate recording_mode, to: StreamServer
 
-  def find_stream_by_producer_token(token), do: Repo.get_by(Stream, producer_token: token)
+  def find_stream_id_by_producer_token(token) do
+    from(s in Stream, where: s.producer_token == ^token, select: s.id)
+    |> Repo.one()
+  end
+
+  @doc "Returns only the fields needed to initialize an unowned broadcaster."
+  def get_stream_startup_info(id) do
+    from(s in Stream, where: s.id == ^id, select: map(s, [:id, :offline_grace_period]))
+    |> Repo.one()
+  end
 
   def get_stream(id) do
     Stream

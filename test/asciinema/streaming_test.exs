@@ -4,6 +4,30 @@ defmodule Asciinema.StreamingTest do
   alias Asciinema.Streaming
   alias Asciinema.Streaming.{Query, Stream}
 
+  describe "producer startup lookups" do
+    test "resolves a producer token to its stream ID regardless of admission" do
+      for live <- [false, true] do
+        stream = insert(:stream, live: live)
+
+        assert Streaming.find_stream_id_by_producer_token(stream.producer_token) == stream.id
+      end
+
+      assert Streaming.find_stream_id_by_producer_token("unknown") == nil
+    end
+
+    test "returns only the unowned broadcaster's startup fields" do
+      stream = insert(:stream, offline_grace_period: 42)
+
+      assert Streaming.get_stream_startup_info(stream.id) == %{
+               id: stream.id,
+               offline_grace_period: 42
+             }
+
+      Repo.delete!(stream)
+      assert Streaming.get_stream_startup_info(stream.id) == nil
+    end
+  end
+
   describe "create_stream/2" do
     test "default params" do
       user =

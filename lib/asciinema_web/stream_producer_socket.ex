@@ -3,7 +3,7 @@ defmodule AsciinemaWeb.StreamProducerSocket do
 
   alias Asciinema.AppEnv
   alias Asciinema.Streaming
-  alias Asciinema.Streaming.{ProducerSession, StreamServer, StreamSupervisor}
+  alias Asciinema.Streaming.{ProducerSession, StreamServer}
   require Logger
 
   @behaviour WebSock
@@ -51,16 +51,16 @@ defmodule AsciinemaWeb.StreamProducerSocket do
   def init(params) when is_map(params) do
     %{token: token, run_token: run_token, protocol: protocol, user_agent: user_agent} = params
 
-    case Streaming.find_stream_by_producer_token(token) do
+    case Streaming.find_stream_id_by_producer_token(token) do
       nil ->
         handle_error(:stream_not_found, %{stream_id: "?"})
 
-      stream ->
-        Logger.info("producer/#{stream.id}: connected")
+      stream_id ->
+        Logger.info("producer/#{stream_id}: connected")
         session = ProducerSession.new(protocol, bucket_opts())
 
         state = %{
-          stream_id: stream.id,
+          stream_id: stream_id,
           run_token: run_token,
           user_agent: user_agent,
           session: session
@@ -71,9 +71,9 @@ defmodule AsciinemaWeb.StreamProducerSocket do
         Process.send_after(self(), :bucket_fill, bucket_fill_interval())
 
         if protocol do
-          Logger.info("producer/#{stream.id}: negotiated #{protocol} protocol")
+          Logger.info("producer/#{stream_id}: negotiated #{protocol} protocol")
         else
-          Logger.info("producer/#{stream.id}: no protocol negotiated, will try to auto-detect")
+          Logger.info("producer/#{stream_id}: no protocol negotiated, will try to auto-detect")
         end
 
         {:ok, state}
@@ -173,10 +173,8 @@ defmodule AsciinemaWeb.StreamProducerSocket do
   defp execute_effect({:reset_stream, args}, state) do
     %{term_size: {cols, rows}, time: time} = args
     Logger.info("producer/#{state.stream_id}: init (#{cols}x#{rows} @#{time / 1_000_000.0})")
-    Logger.info("producer/#{state.stream_id}: stream went online, starting server")
 
-    with {:ok, _pid} <- StreamSupervisor.ensure_child(state.stream_id),
-         :ok <-
+    with :ok <-
            StreamServer.reset(
              state.stream_id,
              state.run_token,

@@ -35,7 +35,7 @@ defmodule Asciinema.Application do
       {Oban, oban_config()},
       # Start distributed registry
       {Horde.Registry, [name: Asciinema.Streaming.StreamRegistry, keys: :unique, members: :auto]},
-      Asciinema.Streaming.StreamSupervisor,
+      {DynamicSupervisor, name: Asciinema.Streaming.StreamSupervisor, strategy: :one_for_one},
       # Start rate limiter
       {PlugAttack.Storage.Ets, name: AsciinemaWeb.PlugAttack.Storage, clean_period: 60_000},
       # Start the public endpoint

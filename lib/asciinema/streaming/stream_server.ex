@@ -17,24 +17,28 @@ defmodule Asciinema.Streaming.StreamServer do
     GenServer.start_link(__MODULE__, stream_id, name: via_tuple(stream_id))
   end
 
+  @doc "Ensures a broadcaster exists and resets it after validating the producer's admission."
   def reset(stream_id, run_token, args, user_agent, protocol \\ nil) do
-    call(stream_id, {:reset, run_token, args, user_agent, protocol})
+    with {:ok, pid} <- ensure_server(stream_id) do
+      call(pid, {:reset, run_token, args, user_agent, protocol})
+    end
   end
 
   def event(stream_id, event_type, payload) do
-    call(stream_id, {:event, {event_type, payload}})
+    call(via_tuple(stream_id), {:event, {event_type, payload}})
   end
 
   def heartbeat(stream_id) do
-    call(stream_id, :heartbeat)
+    call(via_tuple(stream_id), :heartbeat)
   end
 
-  def finish(stream_id), do: call(stream_id, :finish)
+  # Finishing waits for terminate/2 to stage the recording.
+  def finish(stream_id), do: call(via_tuple(stream_id), :finish, 60_000)
 
-  defp call(stream_id, message) do
-    GenServer.call(via_tuple(stream_id), message)
+  defp call(server, message, timeout \\ 5_000) do
+    GenServer.call(server, message, timeout)
   catch
-    :exit, {reason, _} when reason in [:noproc, :normal, :shutdown] ->
+    :exit, {reason, _} when reason in [:noproc, :normal, :shutdown, :stream_not_found] ->
       {:error, :stream_unavailable}
   end
 
@@ -59,20 +63,23 @@ defmodule Asciinema.Streaming.StreamServer do
   def init(stream_id) do
     Logger.info("stream/#{stream_id}: init")
 
-    Process.send_after(self(), :update_schema, 1_000)
-    ViewerTracker.subscribe(stream_id)
-    viewer_count = ViewerTracker.count(stream_id)
+    case Streaming.get_stream_startup_info(stream_id) do
+      nil ->
+        {:stop, :stream_not_found}
 
-    case Streaming.get_stream(stream_id) do
-      nil -> {:stop, :stream_not_found}
-      stream -> init_stream(stream, viewer_count)
+      stream ->
+        ViewerTracker.subscribe(stream_id)
+        Process.send_after(self(), :update_schema, 1_000)
+        {:ok, reschedule_shutdown(new_state(stream))}
     end
   end
 
-  defp init_stream(stream, viewer_count) do
-    state = %{
+  defp new_state(stream) do
+    %{
+      # The full stream is loaded only after a reset is accepted.
       stream: stream,
-      run_token: stream.run_token,
+      # The last accepted run, not the database's pending admission.
+      run_token: nil,
       stream_id: stream.id,
       producer: nil,
       vt: nil,
@@ -86,12 +93,8 @@ defmodule Asciinema.Streaming.StreamServer do
       path: nil,
       writer: nil,
       shutdown_timer: nil,
-      viewer_count: viewer_count
+      viewer_count: ViewerTracker.count(stream.id)
     }
-
-    state = reschedule_shutdown(state)
-
-    {:ok, state}
   end
 
   @impl true
@@ -230,7 +233,7 @@ defmodule Asciinema.Streaming.StreamServer do
   end
 
   @impl true
-  def handle_cast({:info, _from}, %{last_stream_time: nil} = state), do: {:noreply, state}
+  def handle_cast({:info, _pid}, %{producer: nil} = state), do: {:noreply, state}
 
   def handle_cast({:info, pid}, state) do
     stream_time = current_stream_time(state.last_stream_time, state.last_event_time)
@@ -257,7 +260,7 @@ defmodule Asciinema.Streaming.StreamServer do
     {:noreply, %{state | viewer_count: c}}
   end
 
-  def handle_info(:update_schema, %{vt_size: nil} = state) do
+  def handle_info(:update_schema, %{producer: nil} = state) do
     Process.send_after(self(), :update_schema, @update_schema_interval)
 
     {:noreply, state}
@@ -288,10 +291,13 @@ defmodule Asciinema.Streaming.StreamServer do
   @impl true
   def terminate(reason, state) do
     Logger.info("stream/#{state.stream_id}: terminating (#{inspect(reason)})")
-    publish(state.stream_id, :end, %{})
 
-    update_schema(state, live: false, current_viewer_count: 0)
-    end_recording(state)
+    # A server whose first reset was rejected never hosted a broadcast.
+    if state.producer do
+      publish(state.stream_id, :end, %{})
+      update_schema(state, live: false, current_viewer_count: 0)
+      end_recording(state)
+    end
 
     :ok
   end
@@ -302,6 +308,22 @@ defmodule Asciinema.Streaming.StreamServer do
 
   defp via_tuple(stream_id),
     do: {:via, Horde.Registry, {Asciinema.Streaming.StreamRegistry, stream_id}}
+
+  defp ensure_server(stream_id) do
+    case GenServer.whereis(via_tuple(stream_id)) do
+      nil ->
+        case DynamicSupervisor.start_child(
+               Asciinema.Streaming.StreamSupervisor,
+               {__MODULE__, stream_id}
+             ) do
+          {:error, {:already_started, pid}} -> {:ok, pid}
+          result -> result
+        end
+
+      pid ->
+        {:ok, pid}
+    end
+  end
 
   defp update_last_stream_time(state, time) do
     %{state | last_stream_time: time, last_event_time: DateTime.utc_now()}
@@ -452,8 +474,6 @@ defmodule Asciinema.Streaming.StreamServer do
 
     %{state | shutdown_timer: timer}
   end
-
-  defp current_stream_time(nil, nil), do: nil
 
   defp current_stream_time(last_stream_time, last_event_time) do
     last_stream_time + DateTime.diff(DateTime.utc_now(), last_event_time, :microsecond)
