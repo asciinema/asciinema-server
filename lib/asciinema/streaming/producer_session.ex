@@ -2,8 +2,7 @@ defmodule Asciinema.Streaming.ProducerSession do
   # Pure per-connection protocol state for a stream producer. Side effects
   # are returned as data for the socket to execute:
   #
-  #   {:persist_protocol, name}    - save the negotiated/detected protocol
-  #   {:reset_stream, args}        - ensure/claim the stream server and reset it
+  #   {:reset_stream, args}        - ensure the stream server and reset it
   #   {:stream_event, type, args}  - forward an event to the stream server
   #   :stop_stream                 - stop the stream server
   #
@@ -21,29 +20,22 @@ defmodule Asciinema.Streaming.ProducerSession do
     session = %__MODULE__{bucket: new_bucket(bucket_opts)}
 
     if protocol do
-      {session, effects} = select_parser(session, Parser.new(protocol))
-
-      {session, effects}
+      select_parser(session, Parser.new(protocol))
     else
-      {session, []}
+      session
     end
   end
 
   @doc """
   Runs one incoming frame through parser selection, parsing, and command
   validation. Returns effects in execution order and the pending session,
-  or an error with the effects already determined before the failure
-  (protocol persistence happens even when the first frame fails to parse).
+  or `{:error, reason}`.
   """
   def receive_frame(session, frame, now_us)
 
   def receive_frame(%__MODULE__{parser: nil} = session, {opcode, payload} = frame, now_us) do
-    {session, effects} = select_parser(session, Parser.new(Parser.detect({opcode, payload})))
-
-    case do_receive_frame(session, frame, now_us) do
-      {:ok, more_effects, session} -> {:ok, effects ++ more_effects, session}
-      {:error, reason, more_effects} -> {:error, reason, effects ++ more_effects}
-    end
+    session = select_parser(session, Parser.new(Parser.detect({opcode, payload})))
+    do_receive_frame(session, frame, now_us)
   end
 
   def receive_frame(%__MODULE__{} = session, frame, now_us) do
@@ -87,17 +79,12 @@ defmodule Asciinema.Streaming.ProducerSession do
     # the rest stop it on producer disconnect
     stop = not Parser.supports?(parser, :eot)
 
-    session = %{session | parser: parser, stop_on_close: stop}
-
-    {session, [{:persist_protocol, Parser.name(parser)}]}
+    %{session | parser: parser, stop_on_close: stop}
   end
 
   defp do_receive_frame(session, frame, now_us) do
-    with {:ok, commands, parser} <- run_parser(session.parser, frame, now_us),
-         {:ok, effects, session} <- apply_commands(commands, %{session | parser: parser}) do
-      {:ok, effects, session}
-    else
-      {:error, reason} -> {:error, reason, []}
+    with {:ok, commands, parser} <- run_parser(session.parser, frame, now_us) do
+      apply_commands(commands, %{session | parser: parser})
     end
   end
 

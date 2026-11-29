@@ -4,16 +4,19 @@ defmodule AsciinemaWeb.StreamProducerSocketTest do
   use Asciinema.DataCase
 
   import Asciinema.Factory
+  import Asciinema.StreamingTestHelpers
   import Plug.Conn
   import Plug.Test
+  import Phoenix.ConnTest, only: [build_conn: 0, post: 3, json_response: 2]
 
   alias Asciinema.AppEnv
   alias Asciinema.Leb128
   alias Asciinema.Streaming
-  alias Asciinema.Streaming.StreamServer
-  alias AsciinemaWeb.StreamProducerSocket
+  alias Asciinema.Streaming.{Alis, StreamServer, StreamSupervisor}
+  alias AsciinemaWeb.{StreamConsumerSocket, StreamProducerSocket}
 
   @magic "ALiS\x01"
+  @endpoint AsciinemaWeb.Endpoint
 
   describe "connection" do
     test "negotiates a supported sub-protocol" do
@@ -44,19 +47,125 @@ defmodule AsciinemaWeb.StreamProducerSocketTest do
     end
 
     test "initializes the socket when the stream is found" do
-      insert(:stream, producer_token: "s3kr1t", live: true)
+      stream = insert(:stream, live: true, run_token: "current-run")
 
-      assert {:ok, _} = StreamProducerSocket.init(socket_params("s3kr1t"))
+      assert {:ok, _} =
+               StreamProducerSocket.init(socket_params(stream.producer_token, stream.run_token))
+    end
+
+    test "the API producer URL can initialize a broadcast unchanged" do
+      cli = insert(:cli)
+
+      response =
+        build_conn()
+        |> put_req_header("authorization", "Basic " <> Base.encode64(":" <> cli.token))
+        |> post("/api/v1/streams", %{"live" => true})
+        |> json_response(200)
+
+      %{"id" => id, "ws_producer_url" => url} = response
+      stream = Streaming.get_stream(id)
+      StreamServer.subscribe(id, :output)
+
+      on_exit(fn ->
+        if pid =
+             GenServer.whereis({:via, Horde.Registry, {Asciinema.Streaming.StreamRegistry, id}}) do
+          GenServer.stop(pid)
+        end
+      end)
+
+      conn =
+        url
+        |> build_websocket_request(%{"sec-websocket-protocol" => "v1.alis"})
+        |> AsciinemaWeb.Router.call(AsciinemaWeb.Router.init([]))
+
+      assert conn.state == :upgraded
+      assert [{:websocket, {handler, params, _opts}}] = sent_upgrades(conn)
+      assert {:ok, state} = handler.init(params)
+      {:ok, state} = handle(state, @magic)
+      {:ok, state} = handle(state, init_frame())
+      assert {:ok, _} = handle(state, output_frame(1, 100, "from API URL"))
+      assert_receive %StreamServer.Update{event: :output, data: %{text: "from API URL"}}
+      assert :ok = StreamServer.stop(stream.id)
+    end
+
+    test "rejects a missing or superseded run token" do
+      stream = insert(:stream, live: true, run_token: "current-run")
+
+      for run_token <- [nil, "old-run"] do
+        assert {:ok, state} =
+                 StreamProducerSocket.init(socket_params(stream.producer_token, run_token))
+
+        {:ok, state} = handle(state, @magic)
+
+        assert {:stop, :invalid_run_token, {4002, "invalid run token"}, _} =
+                 handle(state, init_frame())
+      end
     end
 
     test "closes when the stream is not found" do
       assert {:stop, :stream_not_found, {4040, "stream not found"}, _} =
-               StreamProducerSocket.init(socket_params("nope"))
+               StreamProducerSocket.init(socket_params("nope", "unknown-run"))
+    end
+
+    test "closes with 4040 on Init when the current run is offline" do
+      stream = insert(:stream, live: false, run_token: "current-run")
+      {_, state} = open_socket(stream: stream)
+      {:ok, state} = handle(state, @magic)
+
+      assert {:stop, :stream_not_found, {4040, _}, _} =
+               handle(state, init_frame())
+    end
+
+    test "a socket opened offline can initialize after same-run readmission" do
+      stream = insert(:stream, live: false, run_token: "run")
+      {_, state} = open_socket(stream: stream)
+      {:ok, state} = handle(state, @magic)
+
+      assert {:ok, _} =
+               Streaming.update_stream(stream, %{"live" => true, "run_token" => stream.run_token})
+
+      assert {:ok, _} = handle(state, init_frame())
+    end
+
+    test "rejects a delayed Init after the stream goes offline" do
+      {stream, state} = open_socket()
+      {:ok, state} = handle(state, @magic)
+      assert {:ok, _} = Streaming.update_stream(stream, %{"live" => false})
+      assert {:stop, :stream_not_found, {4040, _}, _} = handle(state, init_frame())
+    end
+
+    test "rejects a delayed stream initialization after a newer start" do
+      {stream, state} = open_socket()
+      {:ok, state} = handle(state, @magic)
+
+      assert {:ok, new_run} = Streaming.update_stream(stream, %{"live" => true})
+      assert new_run.run_token != stream.run_token
+
+      assert {:stop, :invalid_run_token, {4002, "invalid run token"}, _} =
+               handle(state, init_frame())
+    end
+
+    test "an old producer's EOT leaves the newly admitted token available for readmission" do
+      {stream, state} = open_socket()
+      {:ok, state} = handle(state, @magic)
+      {:ok, state} = handle(state, init_frame())
+      assert {:ok, new_run} = Streaming.update_stream(stream, %{"live" => true})
+
+      assert {:ok, _} = handle(state, eot_frame(1, 100))
+      assert %{live: false, run_token: token} = await_offline(stream)
+      assert token == new_run.run_token
+
+      assert {:ok, resumed} =
+               Streaming.update_stream(stream, %{"live" => true, "run_token" => token})
+
+      {_, next} = open_socket(stream: resumed)
+      {:ok, next} = handle(next, @magic)
+      assert {:ok, _} = handle(next, init_frame())
     end
   end
 
   describe "ALiS message flow" do
-    test "EOT stops the server but keeps the producer socket open with pings" do
+    test "EOT ends the broadcast but keeps the producer socket open with pings" do
       {stream, state} = open_socket()
       StreamServer.subscribe(stream.id, [:reset, :output, :end])
 
@@ -76,20 +185,198 @@ defmodule AsciinemaWeb.StreamProducerSocketTest do
       {:ok, state} = handle(state, eot_frame(2, 50))
 
       assert_receive %StreamServer.Update{event: :end, data: _}, 2_000
-      assert state.session.phase == :eot
-      refute Streaming.get_stream(stream.id).live
+      refute await_offline(stream).live
 
       assert {:ok, ^state} = StreamProducerSocket.handle_info(:server_heartbeat, state)
       assert {:push, {:ping, ""}, ^state} = StreamProducerSocket.handle_info(:client_ping, state)
       assert :ok = StreamProducerSocket.terminate(:remote, state)
+    end
+
+    test "EOT releases live capacity and a subsequent Init closes the producer" do
+      user = insert(:user, live_stream_limit: 1)
+      stream = insert(:stream, user: user, live: true, run_token: "run")
+      {_, state} = open_socket(stream: stream)
+      {:ok, state} = handle(state, @magic)
+      {:ok, state} = handle(state, init_frame())
+      {:ok, state} = handle(state, eot_frame(1, 100))
+      assert %{live: false, run_token: "run"} = await_offline(stream)
+      assert {:ok, _} = Streaming.create_stream(user, %{"live" => true})
 
       assert {:stop, :message_parsing_error, {4005, _}, ^state} = handle(state, init_frame())
     end
 
-    test "the negotiated protocol is persisted at connection time, before any frame" do
-      {stream, _state} = open_socket()
+    test "a heartbeat keeps the broadcast alive past its original inactivity deadline" do
+      stream = insert(:stream, live: true, run_token: "run", offline_grace_period: 2)
+      {_, state} = open_socket(stream: stream)
+      StreamServer.subscribe(stream.id, [:output, :end])
+      assert {:ok, ^state} = StreamProducerSocket.handle_info(:server_heartbeat, state)
+      {:ok, state} = handle(state, @magic)
+      {:ok, state} = handle(state, init_frame())
+
+      refute_receive %StreamServer.Update{event: :end}, 1_200
+      assert {:ok, ^state} = StreamProducerSocket.handle_info(:server_heartbeat, state)
+      refute_receive %StreamServer.Update{event: :end}, 1_200
+
+      assert {:ok, state} = handle(state, output_frame(1, 100, "still online"))
+      assert_receive %StreamServer.Update{event: :output, data: %{text: "still online"}}
+      assert {:ok, _} = handle(state, eot_frame(2, 100))
+      assert_receive %StreamServer.Update{event: :end}, 2_000
+      refute await_offline(stream).live
+    end
+
+    test "a consumer stays connected across broadcasts from separate producer connections" do
+      {stream, producer} = open_socket()
+
+      assert {:push, {:binary, @magic}, consumer} =
+               StreamConsumerSocket.init(%{
+                 token: stream.public_token,
+                 user_id: nil,
+                 protocol: "v1.alis"
+               })
+
+      {:ok, producer} = handle(producer, @magic)
+      {:ok, producer} = handle(producer, init_frame())
+      assert_receive %StreamServer.Update{event: :reset} = reset
+
+      assert {:push, {:binary, <<1, _::binary>>}, consumer} =
+               StreamConsumerSocket.handle_info(reset, consumer)
+
+      {:ok, producer} = handle(producer, eot_frame(1, 100))
+      assert_receive %StreamServer.Update{event: :end} = ended, 2_000
+      refute await_offline(stream).live
+
+      assert {:push, {:binary, <<4>>}, consumer} =
+               StreamConsumerSocket.handle_info(ended, consumer)
+
+      assert {:ok, next_run} = Streaming.update_stream(stream, %{"live" => true})
+      {_, next_producer} = open_socket(stream: next_run)
+      {:ok, next_producer} = handle(next_producer, @magic)
+      {:ok, next_producer} = handle(next_producer, init_frame(time: 1_000))
+      assert_receive %StreamServer.Update{event: :reset} = reset
+
+      assert {:push, {:binary, <<1, _::binary>>}, consumer} =
+               StreamConsumerSocket.handle_info(reset, consumer)
+
+      # Closing the finished producer must not stop the next broadcast.
+      assert :ok = StreamProducerSocket.terminate(:remote, producer)
+      assert {:ok, _} = handle(next_producer, output_frame(1, 100, "next broadcast"))
+      assert_receive %StreamServer.Update{event: :output} = output
+
+      assert {:push, {:binary, frame}, consumer} =
+               StreamConsumerSocket.handle_info(output, consumer)
+
+      assert frame ==
+               Alis.V1.encode_frame({:output, %{id: 1, rel_time: 100, text: "next broadcast"}})
+
+      assert :ok = StreamConsumerSocket.terminate(:remote, consumer)
+    end
+
+    test "the negotiated protocol is persisted only on reset" do
+      {stream, state} = open_socket()
+      assert Streaming.get_stream(stream.id).protocol == nil
+      {:ok, state} = handle(state, @magic)
+      assert Streaming.get_stream(stream.id).protocol == nil
+      assert {:ok, _} = handle(state, init_frame())
 
       assert Streaming.get_stream(stream.id).protocol == "v1.alis"
+    end
+
+    test "losing the stream process allows a reconnect without readmission" do
+      {stream, state} = open_socket()
+      StreamServer.subscribe(stream.id, :output)
+      {:ok, state} = handle(state, @magic)
+      {:ok, state} = handle(state, init_frame())
+      {:ok, pid} = StreamSupervisor.ensure_child(stream.id)
+      ref = Process.monitor(pid)
+
+      Process.exit(pid, :kill)
+      assert_receive {:DOWN, ^ref, :process, ^pid, :killed}, 2_000
+
+      assert {:stop, :stream_unavailable, {4103, _}, _} =
+               handle(state, output_frame(1, 100, "output during process loss"))
+
+      {_, state} = open_socket(stream: stream)
+      {:ok, state} = handle(state, @magic)
+      {:ok, state} = handle(state, init_frame())
+      assert {:ok, _} = handle(state, output_frame(1, 100, "output after reconnect"))
+      assert_receive %StreamServer.Update{event: :output, data: %{text: "output after reconnect"}}
+    end
+
+    test "a producer keeps updating until a new run resets, then loses ownership" do
+      {stream, state} = open_socket()
+      test = self()
+
+      old =
+        Task.async(fn ->
+          {:ok, state} = handle(state, @magic)
+          {:ok, state} = handle(state, init_frame())
+          send(test, :initialized)
+
+          receive do
+            :continue ->
+              assert {:ok, state} = handle(state, output_frame(1, 100, "still broadcasting"))
+              assert {:ok, ^state} = StreamProducerSocket.handle_info(:server_heartbeat, state)
+              send(test, :continued)
+
+              receive do
+                :after_reset ->
+                  assert {:stop, :ownership_lost, {4002, "ownership lost"}, _} =
+                           handle(state, output_frame(2, 100, "displaced"))
+              end
+          end
+        end)
+
+      assert_receive :initialized, 2_000
+      assert {:ok, next} = Streaming.update_stream(stream, %{"live" => true})
+      send(old.pid, :continue)
+      assert_receive :continued, 2_000
+      StreamServer.subscribe(stream.id, :metadata)
+      token = next.run_token
+
+      assert_receive %StreamServer.Update{
+                       event: :metadata,
+                       data: %{live: true, run_token: ^token, snapshot: snapshot}
+                     },
+                     7_000
+
+      assert Asciinema.Recordings.Snapshot.to_ansi(snapshot) =~ "still broadcasting"
+
+      {_, state} = open_socket(stream: next)
+      {:ok, state} = handle(state, @magic)
+      assert {:ok, state} = handle(state, init_frame())
+      send(old.pid, :after_reset)
+      Task.await(old)
+      StreamServer.subscribe(stream.id, :output)
+      assert {:ok, _} = handle(state, output_frame(1, 100, "new broadcast"))
+      assert_receive %StreamServer.Update{event: :output, data: %{text: "new broadcast"}}
+    end
+
+    test "a displaced connection cannot end another connection of the same run" do
+      {stream, state} = open_socket()
+      test = self()
+
+      old =
+        Task.async(fn ->
+          {:ok, state} = handle(state, @magic)
+          {:ok, state} = handle(state, init_frame())
+          send(test, :claimed)
+
+          receive do
+            :end_stream ->
+              assert {:stop, :ownership_lost, {4002, "ownership lost"}, ^state} =
+                       handle(state, eot_frame(1, 100))
+          end
+        end)
+
+      assert_receive :claimed, 2_000
+      {_, state} = open_socket(stream: stream)
+      {:ok, state} = handle(state, @magic)
+      {:ok, state} = handle(state, init_frame())
+
+      send(old.pid, :end_stream)
+      assert {:stop, :ownership_lost, {4002, "ownership lost"}, _} = Task.await(old)
+      assert {:ok, _} = handle(state, output_frame(1, 100, "current output"))
+      assert Streaming.get_stream(stream.id).live
     end
 
     test "invalid init dimensions close with 4003" do
@@ -109,10 +396,12 @@ defmodule AsciinemaWeb.StreamProducerSocketTest do
   end
 
   describe "protocol auto-detection" do
-    test "ALiS magic detects and persists the alis protocol" do
+    test "ALiS magic detects the protocol and Init persists it" do
       {stream, state} = open_socket(protocol: nil)
 
-      {:ok, _state} = handle(state, @magic)
+      {:ok, state} = handle(state, @magic)
+      assert Streaming.get_stream(stream.id).protocol == nil
+      assert {:ok, _} = handle(state, init_frame())
 
       assert Streaming.get_stream(stream.id).protocol == "v1.alis"
     end
@@ -196,6 +485,10 @@ defmodule AsciinemaWeb.StreamProducerSocketTest do
   # Helpers
 
   defp build_upgrade_request(producer_token, headers) do
+    build_websocket_request("/ws/S/#{producer_token}", headers)
+  end
+
+  defp build_websocket_request(url, headers) do
     host = "localhost"
 
     required_headers = %{
@@ -209,7 +502,7 @@ defmodule AsciinemaWeb.StreamProducerSocketTest do
     merged_headers = Map.merge(required_headers, headers)
 
     conn =
-      Enum.reduce(merged_headers, conn(:get, "/ws/S/#{producer_token}"), fn {name, value}, conn ->
+      Enum.reduce(merged_headers, conn(:get, url), fn {name, value}, conn ->
         put_req_header(conn, name, value)
       end)
 
@@ -222,16 +515,21 @@ defmodule AsciinemaWeb.StreamProducerSocketTest do
     StreamProducerSocket.upgrade(conn, path_params)
   end
 
-  defp socket_params(token) do
-    %{token: token, protocol: "v1.alis", user_agent: "test/agent"}
+  defp socket_params(token, run_token) do
+    %{token: token, run_token: run_token, protocol: "v1.alis", user_agent: "test/agent"}
   end
 
   defp open_socket(opts \\ []) do
     protocol = Keyword.get(opts, :protocol, "v1.alis")
-    stream = insert(:stream, live: true)
+
+    stream =
+      Keyword.get_lazy(opts, :stream, fn -> insert(:stream, live: true, run_token: "run") end)
 
     {:ok, state} =
-      StreamProducerSocket.init(%{socket_params(stream.producer_token) | protocol: protocol})
+      StreamProducerSocket.init(%{
+        socket_params(stream.producer_token, stream.run_token)
+        | protocol: protocol
+      })
 
     {stream, state}
   end

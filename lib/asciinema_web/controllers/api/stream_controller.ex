@@ -36,34 +36,37 @@ defmodule AsciinemaWeb.Api.StreamController do
     |> render(:index, streams: result.entries)
   end
 
-  def create(conn, params) do
-    case Streaming.create_stream(conn.assigns.current_user, params) do
-      {:ok, stream} ->
-        render(conn, :show, stream: stream)
+  def create(conn, %{"run_token" => _token}) do
+    render_error(conn, :unprocessable_entity, :resume_requires_update)
+  end
 
-      {:error, reason} ->
-        conn
-        |> put_status(:unprocessable_entity)
-        |> render(:error, reason: reason)
-    end
+  def create(conn, params) do
+    render_result(conn, Streaming.create_stream(conn.assigns.current_user, params))
   end
 
   def update(conn, params) do
-    case Streaming.update_stream(conn.assigns.stream, params) do
-      {:ok, stream} ->
-        render(conn, :show, stream: stream)
-
-      {:error, reason} ->
-        conn
-        |> put_status(:unprocessable_entity)
-        |> render(:error, reason: reason)
-    end
+    render_result(conn, Streaming.update_stream(conn.assigns.stream, params))
   end
 
   def delete(conn, _params) do
     {:ok, _} = Streaming.delete_stream(conn.assigns.stream)
 
     send_resp(conn, :no_content, "")
+  end
+
+  defp render_result(conn, {:ok, stream}), do: render(conn, :show, stream: stream)
+  defp render_result(conn, {:error, :not_found}), do: render_error(conn, :not_found, :not_found)
+
+  defp render_result(conn, {:error, :run_superseded}),
+    do: render_error(conn, :conflict, :run_superseded)
+
+  defp render_result(conn, {:error, reason}),
+    do: render_error(conn, :unprocessable_entity, reason)
+
+  defp render_error(conn, status, reason) do
+    conn
+    |> put_status(status)
+    |> render(:error, reason: reason)
   end
 
   defp authenticate(conn, _opts) do

@@ -67,6 +67,7 @@ config :asciinema, :logger, [
 
 # Use Jason for JSON parsing in Phoenix
 config :phoenix, :json_library, Jason
+config :phoenix, :filter_parameters, ["password", "run_token"]
 
 config :phoenix_template, :format_encoders,
   cast: Jason,

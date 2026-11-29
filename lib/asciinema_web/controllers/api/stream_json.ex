@@ -17,6 +17,7 @@ defmodule AsciinemaWeb.Api.StreamJSON do
       id: stream.id,
       url: url,
       ws_producer_url: ws_producer_url,
+      run_token: stream.run_token,
       audio_url: stream.audio_url,
       live: stream.live,
       title: stream.title,
@@ -35,6 +36,12 @@ defmodule AsciinemaWeb.Api.StreamJSON do
 
       :access_denied ->
         %{type: "access_denied", message: "You don't have access to this stream"}
+
+      :run_superseded ->
+        %{type: "run_superseded", message: "A newer session has taken over this stream"}
+
+      :resume_requires_update ->
+        %{type: "validation_failed", message: "Use PATCH to resume a stream run"}
 
       %Changeset{} = changeset ->
         details = translate_errors(changeset)

@@ -23,8 +23,9 @@ defmodule AsciinemaWeb.UrlHelpers do
     uri = Endpoint.struct_url()
     scheme = @http_to_ws[uri.scheme]
     path = "/ws/S/#{stream.producer_token}"
+    query = stream.run_token && URI.encode_query(run_token: stream.run_token)
 
-    to_string(%{uri | scheme: scheme, path: path})
+    to_string(%{uri | scheme: scheme, path: path, query: query})
   end
 
   def ws_public_url(stream) do

@@ -17,21 +17,25 @@ defmodule Asciinema.Streaming.StreamServer do
     GenServer.start_link(__MODULE__, stream_id, name: via_tuple(stream_id))
   end
 
-  def claim(stream_id) do
-    GenServer.call(via_tuple(stream_id), :claim)
-  end
-
-  def reset(stream_id, args, user_agent) do
-    payload = %{args: args, user_agent: user_agent}
-    GenServer.call(via_tuple(stream_id), {:reset, payload})
+  def reset(stream_id, run_token, args, user_agent, protocol \\ nil) do
+    call(stream_id, {:reset, run_token, args, user_agent, protocol})
   end
 
   def event(stream_id, event_type, payload) do
-    GenServer.call(via_tuple(stream_id), {:event, {event_type, payload}})
+    call(stream_id, {:event, {event_type, payload}})
   end
 
   def heartbeat(stream_id) do
-    GenServer.call(via_tuple(stream_id), :heartbeat)
+    call(stream_id, :heartbeat)
+  end
+
+  def finish(stream_id), do: call(stream_id, :finish)
+
+  defp call(stream_id, message) do
+    GenServer.call(via_tuple(stream_id), message)
+  catch
+    :exit, {reason, _} when reason in [:noproc, :normal, :shutdown] ->
+      {:error, :stream_unavailable}
   end
 
   def subscribe(stream_id, types) when is_list(types) do
@@ -58,10 +62,17 @@ defmodule Asciinema.Streaming.StreamServer do
     Process.send_after(self(), :update_schema, 1_000)
     ViewerTracker.subscribe(stream_id)
     viewer_count = ViewerTracker.count(stream_id)
-    stream = Streaming.get_stream(stream_id)
 
+    case Streaming.get_stream(stream_id) do
+      nil -> {:stop, :stream_not_found}
+      stream -> init_stream(stream, viewer_count)
+    end
+  end
+
+  defp init_stream(stream, viewer_count) do
     state = %{
       stream: stream,
+      run_token: stream.run_token,
       stream_id: stream.id,
       producer: nil,
       vt: nil,
@@ -84,41 +95,62 @@ defmodule Asciinema.Streaming.StreamServer do
   end
 
   @impl true
-  def handle_call(:claim, {pid, _} = _from, state) do
-    state = reschedule_shutdown(state)
+  def handle_call({:reset, run_token, args, user_agent, protocol}, {pid, _}, state) do
+    %{time: time, last_id: last_id, term_size: {cols, rows}} = args
+    theme = args[:term_theme]
 
-    {:reply, :ok, %{state | producer: pid}}
+    fields = [
+      {:protocol, protocol}
+      | schema_changes_for_reset(time, {cols, rows}, user_agent, theme)
+    ]
+
+    case Streaming.reset_stream(state.stream_id, run_token, fields) do
+      {:ok, stream} ->
+        same_position? =
+          run_token == state.run_token and last_id == state.last_event_id
+
+        continue_recording? = same_position? and last_id != 0
+        base_stream_time = if same_position?, do: state.base_stream_time, else: time
+
+        state =
+          %{
+            state
+            | stream: stream,
+              producer: pid,
+              run_token: run_token,
+              theme: theme,
+              user_agent: user_agent,
+              base_stream_time: base_stream_time,
+              last_event_id: last_id
+          }
+          |> reset_vt(cols, rows, args[:term_init])
+          |> update_last_stream_time(time)
+
+        state =
+          if continue_recording? do
+            state
+          else
+            state
+            |> end_recording()
+            |> start_recording(cols, rows, args[:term_init], theme)
+          end
+
+        state = reschedule_shutdown(state)
+
+        publish(state.stream_id, :metadata, state.stream)
+        publish(state.stream_id, :reset, args)
+
+        {:reply, :ok, state}
+
+      {:error, reason} ->
+        {:reply, {:error, reason}, state}
+    end
   end
 
   def handle_call(_message, {pid1, _}, %{producer: pid2} = state) when pid1 != pid2 do
     Logger.info("stream/#{state.stream_id}: rejecting call from non-owner producer")
 
     {:reply, {:error, :ownership_lost}, state}
-  end
-
-  def handle_call({:reset, payload}, _from, state) do
-    %{args: args, user_agent: user_agent} = payload
-    %{time: time, last_id: last_id, term_size: {cols, rows}} = args
-    theme = args[:term_theme]
-    schema_changes = schema_changes_for_reset(time, {cols, rows}, user_agent, theme)
-
-    state =
-      %{state | theme: theme, user_agent: user_agent}
-      |> reset_vt(cols, rows)
-      |> update_base_stream_time(last_id, time)
-      |> update_last_stream_time(time)
-      |> update_schema(schema_changes)
-      |> restart_recording(last_id, cols, rows, args[:term_init], theme)
-      |> save_event_id(last_id)
-
-    if term_init = args[:term_init] do
-      Vt.feed(state.vt, term_init)
-    end
-
-    publish(state.stream_id, :metadata, state.stream)
-    publish(state.stream_id, :reset, args)
-
-    {:reply, :ok, state}
   end
 
   def handle_call({:event, {:output, data}}, _from, state) do
@@ -190,9 +222,11 @@ defmodule Asciinema.Streaming.StreamServer do
   end
 
   def handle_call(:heartbeat, _from, state) do
-    state = reschedule_shutdown(state)
+    {:reply, :ok, reschedule_shutdown(state)}
+  end
 
-    {:reply, :ok, state}
+  def handle_call(:finish, _from, state) do
+    {:stop, :normal, :ok, state}
   end
 
   @impl true
@@ -241,22 +275,21 @@ defmodule Asciinema.Streaming.StreamServer do
       )
 
     publish(state.stream_id, :metadata, state.stream)
-
     {:noreply, state}
   end
 
-  def handle_info(:shutdown, state) do
+  def handle_info({:timeout, timer, :shutdown}, %{shutdown_timer: timer} = state) do
     Logger.info("stream/#{state.stream_id}: shutting down due to missing heartbeats")
-
     {:stop, :normal, state}
   end
+
+  def handle_info({:timeout, _timer, :shutdown}, state), do: {:noreply, state}
 
   @impl true
   def terminate(reason, state) do
     Logger.info("stream/#{state.stream_id}: terminating (#{inspect(reason)})")
-    Logger.debug("stream/#{state.stream_id}: state: #{inspect(state)}")
-
     publish(state.stream_id, :end, %{})
+
     update_schema(state, live: false, current_viewer_count: 0)
     end_recording(state)
 
@@ -270,24 +303,14 @@ defmodule Asciinema.Streaming.StreamServer do
   defp via_tuple(stream_id),
     do: {:via, Horde.Registry, {Asciinema.Streaming.StreamRegistry, stream_id}}
 
-  defp update_base_stream_time(state, client_last_event_id, time) do
-    if client_last_event_id == state.last_event_id do
-      state
-    else
-      %{state | base_stream_time: time}
-    end
-  end
-
   defp update_last_stream_time(state, time) do
     %{state | last_stream_time: time, last_event_time: DateTime.utc_now()}
   end
 
   defp update_schema(state, fields) do
-    stream = Streaming.update_stream(state.stream, fields)
-
+    stream = Streaming.persist_broadcast_state!(state.stream, fields)
     %{state | stream: stream}
   rescue
-    # The stream row have been deleted
     Ecto.StaleEntryError -> state
   end
 
@@ -303,27 +326,14 @@ defmodule Asciinema.Streaming.StreamServer do
 
   defp topic_name(stream_id, type), do: "stream:#{stream_id}:#{type}"
 
-  defp reset_vt(state, cols, rows) do
+  defp reset_vt(state, cols, rows, term_init) do
     {:ok, vt} = Vt.new(cols, rows, 100)
 
-    %{state | vt: vt, vt_size: {cols, rows}}
-  end
-
-  defp restart_recording(
-         state,
-         client_last_event_id,
-         cols,
-         rows,
-         term_init,
-         theme
-       ) do
-    if client_last_event_id == state.last_event_id and client_last_event_id != 0 do
-      state
-    else
-      state
-      |> end_recording()
-      |> start_recording(cols, rows, term_init, theme)
+    if term_init do
+      Vt.feed(vt, term_init)
     end
+
+    %{state | vt: vt, vt_size: {cols, rows}}
   end
 
   defp start_recording(state, cols, rows, term_init, theme) do
@@ -437,7 +447,8 @@ defmodule Asciinema.Streaming.StreamServer do
       Process.cancel_timer(state.shutdown_timer)
     end
 
-    timer = Process.send_after(self(), :shutdown, state.stream.offline_grace_period * 1000)
+    timer =
+      :erlang.start_timer(state.stream.offline_grace_period * 1000, self(), :shutdown)
 
     %{state | shutdown_timer: timer}
   end

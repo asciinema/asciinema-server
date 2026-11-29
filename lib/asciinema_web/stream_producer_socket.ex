@@ -14,7 +14,14 @@ defmodule AsciinemaWeb.StreamProducerSocket do
   @server_heartbeat_interval 15_000
 
   def upgrade(conn, %{"producer_token" => producer_token}) do
-    params = %{token: producer_token, user_agent: user_agent(conn), protocol: nil}
+    conn = fetch_query_params(conn)
+
+    params = %{
+      token: producer_token,
+      run_token: conn.query_params["run_token"],
+      user_agent: user_agent(conn),
+      protocol: nil
+    }
 
     case requested_protocols(conn) do
       [] ->
@@ -42,23 +49,23 @@ defmodule AsciinemaWeb.StreamProducerSocket do
 
   @impl true
   def init(params) when is_map(params) do
-    %{token: token, protocol: protocol, user_agent: user_agent} = params
+    %{token: token, run_token: run_token, protocol: protocol, user_agent: user_agent} = params
 
-    case Streaming.find_live_stream_by_producer_token(token) do
+    case Streaming.find_stream_by_producer_token(token) do
       nil ->
-        handle_error({:stream_not_found, token}, %{stream_id: "?"})
+        handle_error(:stream_not_found, %{stream_id: "?"})
 
       stream ->
         Logger.info("producer/#{stream.id}: connected")
-        {session, effects} = ProducerSession.new(protocol, bucket_opts())
+        session = ProducerSession.new(protocol, bucket_opts())
 
         state = %{
           stream_id: stream.id,
+          run_token: run_token,
           user_agent: user_agent,
           session: session
         }
 
-        {:ok, state} = execute_effects(effects, state)
         Process.send_after(self(), :parser_check, @parser_check_timeout)
         Process.send_after(self(), :client_ping, @client_ping_interval)
         Process.send_after(self(), :bucket_fill, bucket_fill_interval())
@@ -83,16 +90,11 @@ defmodule AsciinemaWeb.StreamProducerSocket do
     with {:ok, session} <- ProducerSession.drain_bucket(state.session, byte_size(payload)),
          {:ok, effects, session} <- ProducerSession.receive_frame(session, frame, now),
          :ok <- log_detection(newly_detected, session, state),
-         {:ok, state} <- execute_effects(effects, state) do
+         :ok <- execute_effects(effects, %{state | session: session}) do
       # the pending session is committed only on full success
       {:ok, %{state | session: session}}
     else
       {:error, reason} ->
-        handle_error(reason, state)
-
-      {:error, reason, effects} ->
-        {:ok, state} = execute_effects(effects, state)
-
         handle_error(reason, state)
     end
   end
@@ -153,13 +155,12 @@ defmodule AsciinemaWeb.StreamProducerSocket do
 
   @impl true
   def terminate(reason, state) do
-    stream_id = state[:stream_id] || state[:token] || "?"
+    stream_id = state[:stream_id] || "?"
     Logger.info("producer/#{stream_id}: terminating (#{inspect(reason)})")
-    Logger.debug("producer/#{stream_id}: state: #{inspect(state)}")
 
     if reason == :remote && state[:session] && ProducerSession.stop_on_close?(state.session) &&
          state[:stream_id] do
-      stop_server(state.stream_id)
+      StreamServer.finish(state.stream_id)
     end
 
     :ok
@@ -168,51 +169,40 @@ defmodule AsciinemaWeb.StreamProducerSocket do
   # Effect execution
 
   defp execute_effects(effects, state) do
-    Enum.reduce_while(effects, {:ok, state}, fn effect, {:ok, state} ->
+    Enum.reduce_while(effects, :ok, fn effect, :ok ->
       case execute_effect(effect, state) do
-        {:ok, state} -> {:cont, {:ok, state}}
+        :ok -> {:cont, :ok}
         {:error, reason} -> {:halt, {:error, reason}}
       end
     end)
-  end
-
-  defp execute_effect({:persist_protocol, protocol}, state) do
-    state.stream_id
-    |> Streaming.get_stream()
-    |> Streaming.update_stream(protocol: protocol)
-
-    {:ok, state}
   end
 
   defp execute_effect({:reset_stream, args}, state) do
     %{term_size: {cols, rows}, time: time} = args
     Logger.info("producer/#{state.stream_id}: init (#{cols}x#{rows} @#{time / 1_000_000.0})")
     Logger.info("producer/#{state.stream_id}: stream went online, starting server")
-    {:ok, _pid} = StreamSupervisor.ensure_child(state.stream_id)
-    :ok = StreamServer.claim(state.stream_id)
 
-    with :ok <- StreamServer.reset(state.stream_id, args, state.user_agent) do
+    with {:ok, _pid} <- StreamSupervisor.ensure_child(state.stream_id),
+         :ok <-
+           StreamServer.reset(
+             state.stream_id,
+             state.run_token,
+             args,
+             state.user_agent,
+             ProducerSession.parser_name(state.session)
+           ) do
       Process.send_after(self(), :server_heartbeat, @server_heartbeat_interval)
 
-      {:ok, state}
+      :ok
     end
   end
 
   defp execute_effect({:stream_event, type, args}, state) do
-    with :ok <- StreamServer.event(state.stream_id, type, args) do
-      {:ok, state}
-    end
+    StreamServer.event(state.stream_id, type, args)
   end
 
   defp execute_effect(:stop_stream, state) do
-    stop_server(state.stream_id)
-
-    {:ok, state}
-  end
-
-  defp stop_server(stream_id) do
-    Logger.info("producer/#{stream_id}: stream ended, stopping the server")
-    StreamServer.stop(stream_id)
+    StreamServer.finish(state.stream_id)
   end
 
   # Private
@@ -232,6 +222,11 @@ defmodule AsciinemaWeb.StreamProducerSocket do
 
   defp handle_error(reason, state) do
     case reason do
+      :invalid_run_token ->
+        Logger.info("producer/#{state.stream_id}: invalid run token")
+
+        {:stop, :invalid_run_token, {4002, "invalid run token"}, state}
+
       :ownership_lost ->
         Logger.info("producer/#{state.stream_id}: stream ownership lost")
 
@@ -260,9 +255,8 @@ defmodule AsciinemaWeb.StreamProducerSocket do
 
         {:stop, :message_parsing_error, {4005, "message parsing error"}, state}
 
-      {:stream_not_found, token} ->
-        Logger.warning("producer: stream not found for producer token #{token}")
-        :timer.sleep(1000)
+      :stream_not_found ->
+        Logger.info("producer/#{state.stream_id}: stream not found or offline")
 
         {:stop, :stream_not_found, {4040, "stream not found"}, state}
 
@@ -270,6 +264,11 @@ defmodule AsciinemaWeb.StreamProducerSocket do
         Logger.info("producer/#{state.stream_id}: header timeout")
 
         {:stop, :header_timeout, {4101, "header timeout"}, state}
+
+      :stream_unavailable ->
+        Logger.info("producer/#{state.stream_id}: stream process unavailable")
+
+        {:stop, :stream_unavailable, {4103, "stream temporarily unavailable"}, state}
     end
   end
 

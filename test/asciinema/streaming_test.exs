@@ -216,6 +216,105 @@ defmodule Asciinema.StreamingTest do
       assert %{schedule: _} = errors_on(changeset)
     end
 
+    test "explicit live updates start new runs and update metadata, even when already live" do
+      old_activity = ~U[2020-01-01 00:00:00Z]
+      stream = insert(:stream, live: true, run_token: "old-run", last_activity_at: old_activity)
+
+      assert {:ok, started} = Streaming.update_stream(stream, %{live: true, title: "Started"})
+      assert is_binary(started.run_token) and started.run_token != stream.run_token
+      assert started.title == "Started"
+      assert DateTime.compare(started.last_activity_at, old_activity) == :gt
+
+      assert {:ok, restarted} =
+               Streaming.update_stream(stream, %{"live" => "true", "title" => "Restarted"})
+
+      assert restarted.run_token != started.run_token
+      assert %{live: true, title: "Restarted", run_token: token} = Repo.reload!(stream)
+      assert token == restarted.run_token
+    end
+
+    test "resumes the stored run with metadata updates despite a stale cached stream" do
+      cached = insert(:stream, run_token: "old-run")
+      {:ok, started} = Streaming.update_stream(cached, %{live: true})
+      Streaming.persist_broadcast_state!(started, live: false)
+
+      assert {:ok, resumed} =
+               Streaming.update_stream(cached, %{
+                 live: true,
+                 run_token: started.run_token,
+                 title: "Resumed"
+               })
+
+      assert resumed.run_token == started.run_token
+      assert %{live: true, title: "Resumed", run_token: token} = Repo.reload!(cached)
+      assert token == started.run_token
+    end
+
+    test "admission writes supplied fields even when they match stale cached values" do
+      cached = insert(:stream, live: true, run_token: "run", title: "Original")
+
+      cached
+      |> change(live: false, title: "Edited", description: "Preserved")
+      |> Repo.update!()
+
+      assert {:ok, resumed} =
+               Streaming.update_stream(cached, %{live: true, run_token: "run", title: "Original"})
+
+      assert %{live: true, title: "Original", description: "Preserved", run_token: "run"} =
+               resumed
+
+      assert %{live: true, title: "Original", description: "Preserved"} = Repo.reload!(cached)
+    end
+
+    test "invalid metadata prevents admission and token replacement" do
+      stream = insert(:stream, title: "Original", run_token: "run")
+
+      assert {:error, changeset} =
+               Streaming.update_stream(stream, %{
+                 "live" => true,
+                 "title" => String.duplicate("x", 129)
+               })
+
+      assert %{title: _} = errors_on(changeset)
+      assert %{live: false, title: "Original", run_token: "run"} = Repo.reload!(stream)
+    end
+
+    test "a superseded token matching the cached stream cannot admit or update metadata" do
+      cached = insert(:stream, live: true, title: "Original", run_token: "old-run")
+      {:ok, current} = Streaming.update_stream(cached, %{live: true})
+
+      assert {:error, :run_superseded} =
+               Streaming.update_stream(cached, %{
+                 live: true,
+                 run_token: cached.run_token,
+                 title: "Obsolete"
+               })
+
+      assert %{live: true, title: "Original", run_token: token} = Repo.reload!(cached)
+      assert token == current.run_token
+    end
+
+    test "invalid run tokens cannot resume a revoked run" do
+      stream = insert(:stream, live: false, run_token: nil)
+
+      for token <- [nil, 123, false, ""] do
+        assert {:error, :run_superseded} =
+                 Streaming.update_stream(stream, %{"live" => true, "run_token" => token})
+      end
+
+      assert %{live: false, run_token: nil} = Repo.reload!(stream)
+    end
+
+    test "admission returns not found when the stream was deleted" do
+      stream = insert(:stream, run_token: "run")
+      Repo.delete!(stream)
+
+      assert {:error, :not_found} = Streaming.update_stream(stream, %{live: true})
+
+      assert {:error, :not_found} =
+               Streaming.update_stream(stream, %{live: true, run_token: stream.run_token})
+    end
+
     test "live stream limit" do
       user = insert(:user, live_stream_limit: 1)
       stream_1 = insert(:stream, user: user, live: false)
@@ -763,6 +862,84 @@ defmodule Asciinema.StreamingTest do
       ids = Enum.map(page.entries, & &1.id)
       assert ids == [third.id, second.id]
       refute first.id in ids
+    end
+  end
+
+  describe "persist_broadcast_state!/2" do
+    test "refreshes activity and preserves the peak viewer count" do
+      old_activity = ~U[2020-01-01 00:00:00Z]
+      stream = insert(:stream, live: true, run_token: "run", last_activity_at: old_activity)
+
+      stream = Streaming.persist_broadcast_state!(stream, current_viewer_count: 5)
+      assert %{peak_viewer_count: 5, current_viewer_count: 5} = stream
+      assert DateTime.compare(stream.last_activity_at, old_activity) == :gt
+
+      assert %{peak_viewer_count: 5, current_viewer_count: 2} =
+               Streaming.persist_broadcast_state!(stream, current_viewer_count: 2)
+    end
+
+    test "persists nullable fields, truncated user agents, and snapshots" do
+      stream = insert(:stream, live: true, run_token: "run", term_theme_fg: "ffffff")
+      user_agent = String.duplicate("a", 256)
+      rows = [[{"hello", %{}, 1}]]
+
+      updated =
+        Streaming.persist_broadcast_state!(stream,
+          term_theme_fg: nil,
+          user_agent: user_agent,
+          snapshot: {rows, {4, 0}}
+        )
+
+      assert updated.term_theme_fg == nil
+      assert updated.user_agent == String.duplicate("a", 255)
+      assert updated.snapshot == Asciinema.Recordings.Snapshot.from_segments(rows, {4, 0})
+    end
+
+    test "writes requested fields even when they match a stale cached row" do
+      cached = insert(:stream, live: false, run_token: "old-run")
+      assert {:ok, current} = Streaming.update_stream(cached, %{"live" => true})
+
+      assert %{live: false, run_token: token} =
+               Streaming.persist_broadcast_state!(cached, live: false)
+
+      assert token == current.run_token
+      assert %{live: false, run_token: ^token} = Streaming.get_stream(cached.id)
+    end
+
+    test "does not overwrite run identity or editable metadata" do
+      stream = insert(:stream, live: true, run_token: "run", title: "Original")
+
+      assert %{live: false, run_token: "run", title: "Original"} =
+               Streaming.persist_broadcast_state!(stream,
+                 live: false,
+                 run_token: "replacement",
+                 title: "Replacement"
+               )
+
+      assert %{live: false, run_token: "run", title: "Original"} = Repo.reload!(stream)
+    end
+
+    test "blank user agents become nil" do
+      stream = insert(:stream, user_agent: "previous")
+      assert %{user_agent: nil} = Streaming.persist_broadcast_state!(stream, user_agent: "  ")
+    end
+  end
+
+  describe "reset_stream/3" do
+    test "reset distinguishes invalid tokens from an offline run" do
+      live = insert(:stream, live: true, run_token: "current-run")
+      offline = insert(:stream, live: false, run_token: "offline-run")
+
+      for token <- [nil, "old-run", "", 123, false] do
+        assert {:error, :invalid_run_token} =
+                 Streaming.reset_stream(live.id, token, user_agent: "obsolete")
+      end
+
+      assert {:error, :stream_not_found} =
+               Streaming.reset_stream(offline.id, "offline-run", user_agent: "offline")
+
+      assert Streaming.get_stream(live.id).live
+      refute Streaming.get_stream(offline.id).live
     end
   end
 
