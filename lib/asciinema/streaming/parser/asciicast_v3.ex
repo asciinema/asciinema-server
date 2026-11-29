@@ -50,55 +50,37 @@ defmodule Asciinema.Streaming.Parser.AsciicastV3 do
     {:error, :init_expected}
   end
 
-  def handle_message([time, "o", text], state) when is_number(time) and is_binary(text) do
-    {id, state} = get_next_id(state)
-    time = state.time_offset + time_as_micros(time)
+  def handle_message([delta_seconds, type, data], state)
+      when is_number(delta_seconds) and is_binary(type) and is_binary(data) do
+    elapsed_us = state.time_offset + time_as_micros(delta_seconds)
+    state = %{state | time_offset: elapsed_us}
 
-    {:ok, {:output, %{id: id, time: time, text: text}}, %{state | time_offset: time}}
-  end
+    case parse_event(type, data) do
+      nil ->
+        {:ok, nil, state}
 
-  def handle_message([time, "i", text], state) when is_number(time) and is_binary(text) do
-    {id, state} = get_next_id(state)
-    time = state.time_offset + time_as_micros(time)
-
-    {:ok, {:input, %{id: id, time: time, text: text}}, %{state | time_offset: time}}
-  end
-
-  def handle_message([time, "r", data], state) when is_number(time) and is_binary(data) do
-    {id, state} = get_next_id(state)
-    time = state.time_offset + time_as_micros(time)
-    [cols, rows] = String.split(data, "x")
-    cols = String.to_integer(cols)
-    rows = String.to_integer(rows)
-
-    {:ok, {:resize, %{id: id, time: time, term_size: {cols, rows}}}, %{state | time_offset: time}}
-  end
-
-  def handle_message([time, "m", label], state) when is_number(time) and is_binary(label) do
-    {id, state} = get_next_id(state)
-    time = state.time_offset + time_as_micros(time)
-
-    {:ok, {:marker, %{id: id, time: time, label: label}}, %{state | time_offset: time}}
-  end
-
-  def handle_message([time, "x", status], state) when is_number(time) and is_binary(status) do
-    {id, state} = get_next_id(state)
-    time = state.time_offset + time_as_micros(time)
-    status = String.to_integer(status)
-
-    {:ok, {:exit, %{id: id, time: time, status: status}}, %{state | time_offset: time}}
-  end
-
-  def handle_message([time, type, data], state)
-      when is_number(time) and is_binary(type) and is_binary(data) do
-    time = state.time_offset + time
-
-    {:ok, nil, %{state | time_offset: time}}
+      {command, args} ->
+        {id, state} = get_next_id(state)
+        {:ok, {command, Map.merge(args, %{id: id, time: elapsed_us})}, state}
+    end
   end
 
   def handle_message(_message, _state) do
     {:error, :message_invalid}
   end
+
+  defp parse_event("o", text), do: {:output, %{text: text}}
+  defp parse_event("i", text), do: {:input, %{text: text}}
+
+  defp parse_event("r", data) do
+    [cols, rows] = String.split(data, "x")
+
+    {:resize, %{term_size: {String.to_integer(cols), String.to_integer(rows)}}}
+  end
+
+  defp parse_event("m", label), do: {:marker, %{label: label}}
+  defp parse_event("x", status), do: {:exit, %{status: String.to_integer(status)}}
+  defp parse_event(_type, _data), do: nil
 
   defp parse_theme(nil), do: nil
 

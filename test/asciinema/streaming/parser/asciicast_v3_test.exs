@@ -148,6 +148,20 @@ defmodule Asciinema.Streaming.Parser.AsciicastV3Test do
       assert {:ok, nil, _state} = parse(state, "# wow")
     end
 
+    test "unknown events advance time without consuming event IDs" do
+      state = parse!(new(), ~s|{"term": {"cols": 80, "rows": 24}}|)
+
+      assert {:ok, {:output, %{id: 1, time: 100_000}}, state} =
+               parse(state, ~s|[0.1, "o", "before"]|)
+
+      assert {:ok, nil, state} = parse(state, ~s|[0.2, "unknown", "ignored"]|)
+      assert {:ok, nil, state} = parse(state, ~s|[1, "unknown", "also ignored"]|)
+      assert %{time_offset: 1_300_000} = state
+
+      assert {:ok, {:output, %{id: 2, time: 1_600_000}}, _state} =
+               parse(state, ~s|[0.3, "o", "after"]|)
+    end
+
     test "malformed resize geometry and exit status error instead of raising" do
       state = parse!(new(), ~s|{"term": {"cols": 80, "rows": 24}}|)
 
