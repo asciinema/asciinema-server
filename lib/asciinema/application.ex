@@ -7,6 +7,7 @@ defmodule Asciinema.Application do
 
   @impl true
   def start(_type, _args) do
+    :ok = Asciinema.Recordings.Paths.validate_config!()
     :ok = Oban.Telemetry.attach_default_logger()
     :ok = Asciinema.ObanErrorReporter.configure()
     Logger.add_handlers(:asciinema)

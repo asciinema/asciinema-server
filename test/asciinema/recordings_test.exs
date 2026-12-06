@@ -5,9 +5,49 @@ defmodule Asciinema.RecordingsTest do
   alias Asciinema.AppEnv
   alias Asciinema.FileStore.Local
   alias Asciinema.Recordings
-  alias Asciinema.Recordings.{Asciicast, AsciicastStats, Query}
+  alias Asciinema.Recordings.{Asciicast, AsciicastStats, Paths, Query}
 
   describe "create_asciicast/3" do
+    @tag :tmp_dir
+    test "uses the same missing-env destination for uploads and legacy migrations", %{
+      tmp_dir: tmp_dir
+    } do
+      store_root = Path.join(tmp_dir, "store")
+      AppEnv.put(Local, path: store_root)
+      AppEnv.put(Paths, recording: "recordings/{env:PROJECT}/{id}.{ext}")
+
+      upload = fixture(:upload, %{path: "2/minimal.cast"})
+      assert {:ok, recording} = Recordings.create_asciicast(insert(:user), upload.path)
+      assert recording.path == "recordings/_/#{recording.id}.cast.zst"
+      bytes = File.read!(Path.join(store_root, recording.path))
+
+      legacy = insert(:asciicast, env: %{}, compressed: true)
+      legacy = Repo.update!(change(legacy, path: "recordings//#{legacy.id}.cast.zst"))
+      full_legacy_path = Path.join(store_root, legacy.path)
+      File.write!(full_legacy_path, bytes)
+
+      migrated = Recordings.migrate_file(legacy)
+      assert migrated.path == "recordings/_/#{legacy.id}.cast.zst"
+      assert File.read!(Path.join(store_root, migrated.path)) == bytes
+      assert Repo.get!(Asciicast, legacy.id).path == migrated.path
+      refute File.exists?(full_legacy_path)
+    end
+
+    @tag :tmp_dir
+    test "encodes header env values in the storage key without changing metadata", %{
+      tmp_dir: tmp_dir
+    } do
+      store_root = Path.join(tmp_dir, "store")
+      AppEnv.put(Local, path: store_root)
+      AppEnv.put(Paths, recording: "recordings/{env:SHELL}/{id}.{ext}")
+
+      upload = fixture(:upload, %{path: "3/full.cast"})
+      assert {:ok, recording} = Recordings.create_asciicast(insert(:user), upload.path)
+      assert recording.env["SHELL"] == "/usr/bin/fish"
+      assert recording.path == "recordings/%2Fusr%2Fbin%2Ffish/#{recording.id}.cast.zst"
+      assert File.regular?(Path.join(store_root, recording.path))
+    end
+
     for version <- [2, 3] do
       test "processes oversized v#{version} resizes safely for text and FTS" do
         version = unquote(version)
@@ -1208,6 +1248,27 @@ defmodule Asciinema.RecordingsTest do
   end
 
   describe "migrate_file/1" do
+    @tag :tmp_dir
+    test "migrates a safe legacy env directory to its encoded path", %{tmp_dir: tmp_dir} do
+      store_root = Path.join(tmp_dir, "store")
+      AppEnv.put(Local, path: store_root)
+      AppEnv.put(Paths, recording: "recordings/{env:PROJECT}/{id}.{ext}")
+
+      old_path = "recordings/team/api/legacy.cast"
+      full_old_path = Path.join(store_root, old_path)
+      File.mkdir_p!(Path.dirname(full_old_path))
+      File.write!(full_old_path, "recording")
+
+      recording =
+        insert(:asciicast, path: old_path, env: %{"PROJECT" => "team/api"}, compressed: false)
+        |> Recordings.migrate_file()
+
+      assert recording.path == "recordings/team%2Fapi/#{recording.id}.cast"
+      assert Repo.get!(Asciicast, recording.id).path == recording.path
+      assert File.read!(Path.join(store_root, recording.path)) == "recording"
+      refute File.exists?(full_old_path)
+    end
+
     test "is noop when the file path is up to date" do
       asciicast =
         :asciicast
