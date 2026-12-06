@@ -34,6 +34,9 @@ defmodule AsciinemaWeb.Api.RecordingController do
         |> put_resp_header("location", url(~p"/a/#{asciicast}"))
         |> render(:show, asciicast: asciicast)
 
+      {:error, :invalid_store_path} ->
+        raise Asciinema.FileStore.InvalidPathError
+
       {:error, reason} ->
         conn
         |> put_status(:unprocessable_entity)

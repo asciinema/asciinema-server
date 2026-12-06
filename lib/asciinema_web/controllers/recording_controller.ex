@@ -59,6 +59,9 @@ defmodule AsciinemaWeb.RecordingController do
           |> put_resp_header("retry-after", "5")
           |> send_resp(503, "")
 
+        {:error, :invalid_store_path} ->
+          raise Asciinema.FileStore.InvalidPathError
+
         {:error, error} ->
           raise error
       end

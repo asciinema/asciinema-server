@@ -2,6 +2,8 @@ defmodule Asciinema.RecordingsTest do
   use Asciinema.DataCase, async: true
   import Asciinema.Factory
   import Asciinema.ZstdTestHelpers
+  alias Asciinema.AppEnv
+  alias Asciinema.FileStore.Local
   alias Asciinema.Recordings
   alias Asciinema.Recordings.{Asciicast, AsciicastStats, Query}
 
@@ -806,6 +808,18 @@ defmodule Asciinema.RecordingsTest do
   end
 
   describe "delete_asciicast/1" do
+    @tag :tmp_dir
+    test "deletes the row without touching an unsafe legacy file", %{tmp_dir: tmp_dir} do
+      AppEnv.put(Local, path: Path.join(tmp_dir, "store"))
+      outside_path = Path.join(tmp_dir, "outside.cast")
+      File.write!(outside_path, "sentinel")
+      recording = insert(:asciicast, path: "../outside.cast")
+
+      assert {:ok, _} = Recordings.delete_asciicast(recording)
+      refute Repo.get(Asciicast, recording.id)
+      assert File.read!(outside_path) == "sentinel"
+    end
+
     test "v1/v2" do
       asciicast = insert(:asciicast_v1) |> with_file()
       assert {:ok, _asciicast} = Recordings.delete_asciicast(asciicast)
@@ -1180,6 +1194,16 @@ defmodule Asciinema.RecordingsTest do
       assert page.total_pages > 10
       assert page.page_number == 11
       assert page.total_entries == 21
+    end
+  end
+
+  describe "fetch_cast_path/1" do
+    @tag :tmp_dir
+    test "rejects an unsafe stored path", %{tmp_dir: tmp_dir} do
+      AppEnv.put(Local, path: Path.join(tmp_dir, "store"))
+      recording = build(:asciicast, path: "../outside.cast")
+
+      assert {:error, :invalid_store_path} = Recordings.fetch_cast_path(recording)
     end
   end
 

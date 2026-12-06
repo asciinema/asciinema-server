@@ -96,6 +96,9 @@ defmodule Asciinema.Recordings do
           end,
           40_000
         )
+
+      {:error, _} = error ->
+        error
     end
   end
 
@@ -106,6 +109,9 @@ defmodule Asciinema.Recordings do
     case fetch_cast_path(asciicast) do
       {:ok, path} ->
         path
+
+      {:error, :invalid_store_path} ->
+        raise FileStore.InvalidPathError
 
       {:error, error} ->
         raise error
@@ -908,9 +914,21 @@ defmodule Asciinema.Recordings do
   def delete_asciicast(asciicast) do
     with {:ok, asciicast} <- Repo.delete(asciicast) do
       case FileStore.delete_file(asciicast.path) do
-        :ok -> {:ok, asciicast}
-        {:error, :enoent} -> {:ok, asciicast}
-        otherwise -> otherwise
+        :ok ->
+          {:ok, asciicast}
+
+        {:error, :enoent} ->
+          {:ok, asciicast}
+
+        {:error, :invalid_store_path} ->
+          Logger.warning(
+            "deleted recording #{asciicast.id} without removing unsafe storage path #{inspect(asciicast.path)}"
+          )
+
+          {:ok, asciicast}
+
+        otherwise ->
+          otherwise
       end
     end
   end
@@ -920,21 +938,23 @@ defmodule Asciinema.Recordings do
   def compress_asciicast(%Asciicast{} = asciicast) do
     asciicast = Repo.preload(asciicast, :user)
     old_store_path = asciicast.path
-    source_path = get_cast_path!(asciicast)
-    {zst_path, changeset} = compress_file(source_path, asciicast)
-    {new_store_path, changeset} = assign_store_path(changeset)
-    :ok = save_file(zst_path, new_store_path)
-    _ = File.rm(zst_path)
 
-    try do
-      asciicast = Repo.update!(changeset)
-      maybe_delete_file(old_store_path)
+    with {:ok, source_path} <- fetch_cast_path(asciicast),
+         {zst_path, changeset} = compress_file(source_path, asciicast),
+         {new_store_path, changeset} = assign_store_path(changeset),
+         :ok <- save_file(zst_path, new_store_path) do
+      _ = File.rm(zst_path)
 
-      {:ok, asciicast}
-    rescue
-      error ->
-        maybe_delete_file(new_store_path)
-        reraise error, __STACKTRACE__
+      try do
+        asciicast = Repo.update!(changeset)
+        maybe_delete_file(old_store_path)
+
+        {:ok, asciicast}
+      rescue
+        error ->
+          maybe_delete_file(new_store_path)
+          reraise error, __STACKTRACE__
+      end
     end
   end
 
@@ -1233,6 +1253,7 @@ defmodule Asciinema.Recordings do
     :ok
   end
 
+  @doc "Returns the migrated recording, or {:error, reason} if storage rejects the move."
   def migrate_file(id) when is_integer(id) do
     id
     |> get_asciicast()
@@ -1246,15 +1267,16 @@ defmodule Asciinema.Recordings do
     if cur_path != new_path do
       changeset = change(asciicast, path: new_path)
 
-      {:ok, asciicast} =
-        Repo.transact(fn ->
-          asciicast = Repo.update!(changeset)
-          :ok = FileStore.move_file(cur_path, new_path)
+      case Repo.transact(fn ->
+             asciicast = Repo.update!(changeset)
 
-          {:ok, asciicast}
-        end)
-
-      asciicast
+             with :ok <- FileStore.move_file(cur_path, new_path) do
+               {:ok, asciicast}
+             end
+           end) do
+        {:ok, asciicast} -> asciicast
+        {:error, _} = error -> error
+      end
     else
       asciicast
     end

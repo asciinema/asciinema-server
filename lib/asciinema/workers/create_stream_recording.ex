@@ -37,27 +37,28 @@ defmodule Asciinema.Workers.CreateStreamRecording do
   end
 
   defp finalize(user, stream_id, file_store_path, base_attrs) do
-    with {:ok, local_path} <- fetch(file_store_path) do
-      case create(user, stream_id, local_path, base_attrs) do
-        {:ok, _asciicast} ->
-          _ = FileStore.delete_file(file_store_path)
-          :ok
+    with {:ok, local_path} <- fetch(file_store_path),
+         {:ok, _asciicast} <- create(user, stream_id, local_path, base_attrs) do
+      _ = FileStore.delete_file(file_store_path)
+      :ok
+    else
+      {:error, :invalid_store_path} ->
+        {:cancel, :invalid_store_path}
 
-        {:error, :empty_recording} ->
-          Logger.info(
-            "CreateStreamRecording: stream #{inspect(stream_id)} produced an empty recording, discarding staged capture #{file_store_path}"
-          )
+      {:error, :empty_recording} ->
+        Logger.info(
+          "CreateStreamRecording: stream #{inspect(stream_id)} produced an empty recording, discarding staged capture #{file_store_path}"
+        )
 
-          _ = FileStore.delete_file(file_store_path)
-          :discard
+        _ = FileStore.delete_file(file_store_path)
+        :discard
 
-        {:error, reason} = err ->
-          Logger.error(
-            "CreateStreamRecording failed for stream #{inspect(stream_id)}: #{inspect(reason)}"
-          )
+      {:error, reason} = err ->
+        Logger.error(
+          "CreateStreamRecording failed for stream #{inspect(stream_id)}: #{inspect(reason)}"
+        )
 
-          err
-      end
+        err
     end
   end
 
@@ -107,6 +108,9 @@ defmodule Asciinema.Workers.CreateStreamRecording do
           :ok -> {:ok, tmp_path}
           {:error, _reason} = err -> err
         end
+
+      {:error, _} = error ->
+        error
     end
   end
 end

@@ -66,6 +66,26 @@ defmodule AsciinemaWeb.Api.RecordingControllerTest do
   describe "create with authentication" do
     setup [:authenticate]
 
+    @tag :tmp_dir
+    test "reports a rejected storage destination as a server error", %{
+      conn: conn,
+      tmp_dir: tmp_dir
+    } do
+      AppEnv.put(Asciinema.FileStore.Local, path: Path.join(tmp_dir, "store"))
+      AppEnv.put(Asciinema.Recordings.Paths, recording: "../outside.cast")
+
+      {_status, _headers, body} =
+        assert_error_sent 500, fn -> upload(conn, minimal_upload()) end
+
+      assert Jason.decode!(body) == %{
+               "type" => "internal_server_error",
+               "message" => "Internal server error"
+             }
+
+      assert Asciinema.Repo.aggregate(Recordings.Asciicast, :count) == 0
+      refute File.exists?(Path.join(tmp_dir, "outside.cast"))
+    end
+
     test "json file, v1 format succeeds", %{conn: conn} do
       upload = fixture(:upload, %{path: "1/full.json"})
 

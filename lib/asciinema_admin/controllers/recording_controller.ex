@@ -46,7 +46,7 @@ defmodule AsciinemaAdmin.RecordingController do
   """
   def cast_file(conn, %{"id" => id}) do
     asciicast = Recordings.get_asciicast!(id)
-    {:ok, path} = Recordings.fetch_cast_path(asciicast)
+    path = Recordings.get_cast_path!(asciicast)
 
     conn =
       conn

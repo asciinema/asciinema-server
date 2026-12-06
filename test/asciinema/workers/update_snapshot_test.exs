@@ -8,6 +8,15 @@ defmodule Asciinema.Workers.UpdateSnapshotTest do
   alias Asciinema.Workers.UpdateSnapshot
 
   describe "perform/1" do
+    @tag :tmp_dir
+    test "cancels an unsafe stored path", %{tmp_dir: tmp_dir} do
+      Asciinema.AppEnv.put(Asciinema.FileStore.Local, path: Path.join(tmp_dir, "store"))
+      asciicast = insert(:asciicast, path: "../outside.cast")
+
+      assert perform_job(UpdateSnapshot, %{asciicast_id: asciicast.id}) ==
+               {:cancel, :invalid_store_path}
+    end
+
     test "generates the snapshot" do
       asciicast = insert(:asciicast_v2, snapshot: nil) |> with_file()
 

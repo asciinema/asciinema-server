@@ -1,6 +1,10 @@
 defmodule Asciinema.FileStore do
-  @doc "Returns URI for a given path"
-  @callback uri(path :: String.t()) :: String.t()
+  defmodule InvalidPathError do
+    defexception message: "unsafe recording storage path"
+  end
+
+  @doc "Returns URI for a given path, or an error if the path is unsafe"
+  @callback uri(path :: String.t()) :: String.t() | {:error, term}
 
   @doc "Puts file at given path in store"
   @callback put_file(

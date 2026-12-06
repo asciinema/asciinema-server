@@ -2,6 +2,22 @@ defmodule AsciinemaWeb.RecordingControllerTest do
   use AsciinemaWeb.ConnCase, async: true
   import Asciinema.Factory
 
+  @tag :tmp_dir
+  test "reports an unsafe stored path as a server error without exposing it", %{
+    conn: conn,
+    tmp_dir: tmp_dir
+  } do
+    Asciinema.AppEnv.put(Asciinema.FileStore.Local, path: Path.join(tmp_dir, "store"))
+    recording = insert(:asciicast, visibility: :public, path: "../outside.cast")
+    File.write!(Path.join(tmp_dir, "outside.cast"), "sentinel")
+
+    {_status, _headers, body} =
+      assert_error_sent 500, fn -> get(conn, ~p"/a/#{recording}" <> ".cast") end
+
+    refute body =~ "outside.cast"
+    refute body =~ "sentinel"
+  end
+
   test "HTML responses vary by Accept", %{conn: conn} do
     asciicast = insert(:asciicast)
     conn = conn |> put_req_header("accept", "text/html") |> get(~p"/a/#{asciicast}")
