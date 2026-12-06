@@ -2,7 +2,7 @@ defmodule Asciinema.Workers.MigrateRecordingFiles do
   use Oban.Worker,
     unique: [
       period: :infinity,
-      states: [:available, :retryable]
+      states: :incomplete
     ]
 
   require Logger
@@ -12,10 +12,18 @@ defmodule Asciinema.Workers.MigrateRecordingFiles do
   @impl Oban.Worker
   def perform(%Oban.Job{args: %{"asciicast_id" => id}}) do
     Logger.info("migrating file for recording #{id}...")
-    Recordings.migrate_file(id)
-    Logger.info("recording #{id} file migrated")
 
-    :ok
+    case Recordings.migrate_file(id) do
+      {:error, :invalid_store_path} ->
+        {:cancel, :invalid_store_path}
+
+      {:error, _} = error ->
+        error
+
+      _asciicast ->
+        Logger.info("recording #{id} file migrated")
+        :ok
+    end
   end
 
   def perform(%Oban.Job{args: %{"user_id" => user_id}}) do

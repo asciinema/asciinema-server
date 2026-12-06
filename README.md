@@ -6,7 +6,7 @@ It implements a hosting platform for terminal session recordings and live
 streaming. It offers a familiar web interface for viewing, browsing, sharing
 and managing recordings and streams. This includes [HTTP
 API](https://docs.asciinema.org/manual/server/api/), which is used by the
-[asciinema CLI](https://docs.asciinema.org/manual/cli/index.md).
+[asciinema CLI](https://docs.asciinema.org/manual/cli/).
 
 The server is built with [Elixir language](https://elixir-lang.org/) and
 [Phoenix framework](https://www.phoenixframework.org/). It embeds asciinema's
@@ -49,6 +49,34 @@ Notable features:
 
 Refer to [asciinema server docs](https://docs.asciinema.org/manual/server/) for
 further details.
+
+## Development
+
+To work on the server, first download the source code:
+
+```sh
+git clone https://github.com/asciinema/asciinema-server
+cd asciinema-server
+```
+
+The recommended way to get the toolchain is the Nix dev shell, which provides
+everything needed (Elixir, Node.js, Rust, and supporting tools) and just works:
+
+```sh
+nix develop
+```
+
+If you don't use Nix, you need Elixir (1.19 or later), Erlang/OTP (28 or
+later), Node.js, and the Rust toolchain (used for the native NIFs).
+
+Either way, a running PostgreSQL server is required.
+
+Then run `mix setup` to install dependencies, set up the database and build
+assets, `just serve` (or `iex -S mix phx.server`) to start the server, and
+`mix test` to run the tests.
+
+If you'd like to propose or submit any changes, please read the
+[contribution guidelines](CONTRIBUTING.md) first.
 
 ## Donations
 

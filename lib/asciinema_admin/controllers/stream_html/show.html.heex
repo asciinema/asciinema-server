@@ -20,15 +20,15 @@
       </.form>
       <hr />
       <.form
-        :if={@stream.live}
+        :if={@stream.live or not is_nil(@stream.run_token)}
         for={%{}}
         action={~p"/admin/streams/#{@stream.id}/disconnect"}
         method="post"
-        data-confirm="Force-disconnect this live stream?"
+        data-confirm="Disconnect this stream and revoke its current admission?"
       >
-        <button type="submit">Force-disconnect</button>
+        <button type="submit">Disconnect stream</button>
       </.form>
-      <hr :if={@stream.live} />
+      <hr :if={@stream.live or not is_nil(@stream.run_token)} />
       <.form
         for={%{}}
         method="delete"

@@ -22,7 +22,8 @@ defmodule AsciinemaWeb do
   def controller do
     quote do
       use Phoenix.Controller,
-        formats: [:html, :json, :svg, :xml, :text]
+        formats: [:html, :json, :svg, :xml, :text],
+        layouts: [html: {AsciinemaWeb.LayoutView, :app}]
 
       import Plug.Conn
       import AsciinemaWeb.UrlHelpers
@@ -48,8 +49,7 @@ defmodule AsciinemaWeb do
         namespace: AsciinemaWeb
 
       # Import convenience functions from controllers
-      import Phoenix.Controller,
-        only: [get_flash: 1, get_flash: 2, view_module: 1, view_template: 1]
+      import Phoenix.Controller, only: [view_module: 1, view_template: 1]
 
       # Include shared imports and aliases for views
       unquote(view_helpers())
@@ -98,8 +98,8 @@ defmodule AsciinemaWeb do
 
   defp view_helpers do
     quote do
-      # Use all HTML functionality (forms, tags, etc)
-      use Phoenix.HTML
+      # HTML escaping functionality
+      import Phoenix.HTML
 
       # Import LiveView and .heex helpers (live_render, live_patch, <.form>, etc)
       import Phoenix.LiveView.Helpers
@@ -113,7 +113,6 @@ defmodule AsciinemaWeb do
       import AsciinemaWeb.Icons
 
       import AsciinemaWeb.ErrorHelpers
-      alias AsciinemaWeb.Router.Helpers, as: Routes
 
       import AsciinemaWeb.UrlHelpers
       import AsciinemaWeb.ApplicationView

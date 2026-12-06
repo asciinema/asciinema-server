@@ -7,8 +7,14 @@ defmodule Asciinema.Streaming do
 
   defdelegate recording_mode, to: StreamServer
 
-  def find_live_stream_by_producer_token(token) do
-    from(s in Stream, where: s.live and s.producer_token == ^token)
+  def find_stream_id_by_producer_token(token) do
+    from(s in Stream, where: s.producer_token == ^token, select: s.id)
+    |> Repo.one()
+  end
+
+  @doc "Returns only the fields needed to initialize an unowned broadcaster."
+  def get_stream_startup_info(id) do
+    from(s in Stream, where: s.id == ^id, select: map(s, [:id, :offline_grace_period]))
     |> Repo.one()
   end
 
@@ -424,9 +430,18 @@ defmodule Asciinema.Streaming do
       term_adaptive_palette: user.term_adaptive_palette
     }
     |> change_stream(params)
+    |> maybe_admit_run()
     |> put_assoc(:user, user)
     |> Repo.insert()
     |> convert_live_limit_error(user.live_stream_limit)
+  end
+
+  defp maybe_admit_run(changeset) do
+    if get_change(changeset, :live) do
+      change(changeset, run_token: generate_producer_token(), last_activity_at: now())
+    else
+      changeset
+    end
   end
 
   defp convert_live_limit_error(result, live_stream_limit) do
@@ -455,27 +470,30 @@ defmodule Asciinema.Streaming do
   def change_stream(stream, attrs) when is_map(attrs) do
     stream
     |> Repo.preload(:user)
-    |> cast(attrs, [
-      :audio_url,
-      :buffer_time,
-      :description,
-      :env,
-      :live,
-      :shell,
-      :term_font_family,
-      :term_line_height,
-      :term_theme_name,
-      :term_theme_prefer_original,
-      :term_bold_is_bright,
-      :term_adaptive_palette,
-      :term_cursor_mode,
-      :keystroke_overlay,
-      :term_type,
-      :term_version,
-      :title,
-      :visibility,
-      :schedule
-    ])
+    |> cast(
+      attrs,
+      [
+        :audio_url,
+        :buffer_time,
+        :description,
+        :env,
+        :live,
+        :shell,
+        :term_font_family,
+        :term_line_height,
+        :term_theme_name,
+        :term_theme_prefer_original,
+        :term_bold_is_bright,
+        :term_adaptive_palette,
+        :term_cursor_mode,
+        :keystroke_overlay,
+        :term_type,
+        :term_version,
+        :title,
+        :visibility,
+        :schedule
+      ]
+    )
     |> validate_schedule()
     |> validate_number(:buffer_time,
       greater_than_or_equal_to: 0.0,
@@ -504,34 +522,119 @@ defmodule Asciinema.Streaming do
     end)
   end
 
-  def update_stream(stream, attrs) when is_list(attrs) do
+  @doc """
+  Updates an existing stream with the given attributes.
+
+  An explicit `live: true` starts a new run, or resumes the
+  current run when its `run_token` is supplied. Admission and metadata updates
+  are persisted together under a row lock.
+
+  When setting `live: true`, the PostgreSQL trigger
+  (`enforce_live_stream_limit`) enforces the user's live stream limit.
+  """
+  def update_stream(%Stream{} = stream, attrs) when is_map(attrs) do
+    attrs = Map.new(attrs, fn {key, value} -> {to_string(key), value} end)
+
+    if Ecto.Type.cast(:boolean, attrs["live"]) == {:ok, true} do
+      admit_stream(stream.id, attrs)
+    else
+      do_update_stream(stream, attrs)
+    end
+  end
+
+  defp do_update_stream(stream, attrs, fields \\ []) do
+    # change_stream preloads :user into the changeset, so read the limit from
+    # there. Callers may pass a stream without the user loaded.
+    changeset =
+      stream
+      |> change_stream(attrs)
+      |> change_next_start_at()
+      |> change(fields)
+
+    changeset
+    |> Repo.update()
+    |> convert_live_limit_error(changeset.data.user.live_stream_limit)
+  end
+
+  @doc """
+  Persists fields supplied by the broadcaster and returns the refreshed stream.
+
+  Writes supplied fields even when they match the broadcaster's potentially stale
+  cached stream. Does not update run identity or user-editable metadata.
+  """
+  def persist_broadcast_state!(%Stream{} = stream, fields) when is_list(fields) do
     stream
-    |> cast(Enum.into(attrs, %{}), Stream.__schema__(:fields))
+    |> cast(
+      Map.new(fields),
+      [
+        :protocol,
+        :last_started_at,
+        :term_cols,
+        :term_rows,
+        :user_agent,
+        :term_theme_fg,
+        :term_theme_bg,
+        :term_theme_palette,
+        :current_viewer_count,
+        :snapshot,
+        :live
+      ],
+      force_changes: true
+    )
     |> truncate(:user_agent, @max_user_agent_len)
     |> change_peak_viewer_count()
     |> change_last_activity()
     |> Repo.update!(returning: true)
   end
 
-  @doc """
-  Updates an existing stream with the given attributes.
+  def reset_stream(id, run_token, fields) do
+    Repo.transact(fn ->
+      case lock_stream(id) do
+        nil ->
+          {:error, :stream_not_found}
 
-  When setting `live: true`, the PostgreSQL trigger
-  (`enforce_live_stream_limit`) will enforce the user's live stream limit to
-  prevent race conditions. The trigger uses row-level locking to ensure
-  atomicity during concurrent updates.
-  """
-  def update_stream(stream, attrs) when is_map(attrs) do
-    # change_stream preloads :user into the changeset, so read the limit from
-    # there — callers may pass a stream without the user loaded.
-    changeset =
-      stream
-      |> change_stream(attrs)
-      |> change_next_start_at()
+        %Stream{run_token: ^run_token} = stream when is_binary(run_token) ->
+          if stream.live,
+            do: {:ok, persist_broadcast_state!(stream, fields)},
+            else: {:error, :stream_not_found}
 
-    changeset
-    |> Repo.update()
-    |> convert_live_limit_error(changeset.data.user.live_stream_limit)
+        _ ->
+          {:error, :invalid_run_token}
+      end
+    end)
+  end
+
+  defp admit_stream(id, attrs) do
+    Repo.transact(fn ->
+      case lock_stream(id) do
+        nil ->
+          {:error, :not_found}
+
+        stream ->
+          with {:ok, run_token} <- admission_token(stream, attrs) do
+            do_update_stream(stream, attrs, run_token: run_token, last_activity_at: now())
+          end
+      end
+    end)
+  end
+
+  defp lock_stream(id) do
+    # Serialize stream updates without blocking recording inserts' foreign key checks.
+    from(s in Stream, where: s.id == ^id, lock: "FOR NO KEY UPDATE", preload: [:user])
+    |> Repo.one()
+  end
+
+  defp admission_token(stream, attrs) do
+    case Map.fetch(attrs, "run_token") do
+      :error ->
+        {:ok, generate_producer_token()}
+
+      {:ok, token} when is_binary(token) and token == stream.run_token ->
+        {:ok, token}
+
+      {:ok, _token} ->
+        {:error, :run_superseded}
+    end
   end
 
   defp validate_schedule(changeset) do
@@ -563,14 +666,12 @@ defmodule Asciinema.Streaming do
   end
 
   defp change_last_activity(changeset) do
-    case fetch_field!(changeset, :live) do
-      true ->
-        change(changeset, %{last_activity_at: DateTime.utc_now(:second)})
-
-      false ->
-        changeset
-    end
+    if fetch_field!(changeset, :live),
+      do: change(changeset, last_activity_at: now()),
+      else: changeset
   end
+
+  defp now, do: DateTime.utc_now(:second)
 
   defp get_next_start_at(schedule, timezone) do
     schedule
@@ -624,17 +725,23 @@ defmodule Asciinema.Streaming do
   def delete_stream(stream), do: Repo.delete(stream)
 
   @doc """
-  Attempts to stop the GenServer driving a live stream. Returns `:ok` on
-  success, `{:error, :not_running}` if no server is registered for the stream.
+  Revokes the stream's current admission and stops its broadcaster, if present.
+  Succeeds even when the stream is already offline or revoked.
   """
   def disconnect_stream(%Stream{id: id}) do
+    from(s in Stream, where: s.id == ^id)
+    |> Repo.update_all(
+      set: [live: false, run_token: nil, current_viewer_count: 0, updated_at: now()]
+    )
+
     try do
       StreamServer.stop(id, :shutdown)
-      :ok
     catch
-      :exit, {:noproc, _} -> {:error, :not_running}
-      :exit, :noproc -> {:error, :not_running}
+      :exit, {reason, _} when reason in [:noproc, :normal, :shutdown] -> :ok
+      :exit, :noproc -> :ok
     end
+
+    :ok
   end
 
   def delete_streams(%{streams: _} = owner) do
@@ -645,7 +752,7 @@ defmodule Asciinema.Streaming do
 
   def reassign_streams(src_user_id, dst_user_id) do
     from(s in Stream, where: s.user_id == ^src_user_id)
-    |> Repo.update_all(set: [user_id: dst_user_id, updated_at: Timex.now()])
+    |> Repo.update_all(set: [user_id: dst_user_id, updated_at: DateTime.utc_now()])
   end
 
   def mark_inactive_streams_offline do

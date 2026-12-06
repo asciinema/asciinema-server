@@ -130,6 +130,9 @@ defmodule Asciinema.AccountsTest do
     test "non-existing user, by email, when email is invalid" do
       assert Accounts.initiate_login("foo@") == {:error, :email_invalid}
       assert Accounts.initiate_login("foo@ex.ample..com") == {:error, :email_invalid}
+      assert Accounts.initiate_login("foo.@example.com") == {:error, :email_invalid}
+      assert Accounts.initiate_login(".foo@example.com") == {:error, :email_invalid}
+      assert Accounts.initiate_login("fo..o@example.com") == {:error, :email_invalid}
     end
 
     test "non-existing user, by username" do
@@ -143,6 +146,7 @@ defmodule Asciinema.AccountsTest do
 
       assert success(user, %{username: "newone"}).username == "newone"
       assert success(user, %{name: "New One"}).name == "New One"
+      assert success(user, %{ui_color_scheme: :dark}).ui_color_scheme == :dark
     end
 
     test "validation failures" do
@@ -150,6 +154,8 @@ defmodule Asciinema.AccountsTest do
 
       assert_validation_error(user, %{username: ""})
       assert_validation_error(user, %{term_theme_name: "lol"})
+      assert_validation_error(user, %{ui_color_scheme: nil})
+      assert_validation_error(user, %{ui_color_scheme: "lol"})
     end
 
     defp success(user, attrs) do

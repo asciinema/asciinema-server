@@ -16,6 +16,7 @@ defmodule Asciinema.Workers.CompressRecording do
       :ok
     else
       {:error, :not_found} -> :discard
+      {:error, :invalid_store_path} -> {:cancel, :invalid_store_path}
       {:error, _} = result -> result
       result -> {:error, result}
     end

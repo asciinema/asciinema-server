@@ -6,16 +6,12 @@
 
 .c-stream {
   &.a-index {
-    h2 {
-      margin: 2rem 0 3rem;
-    }
-
-    .create-stream {
-      float: right;
-      margin-right: 10px;
-    }
-
     .stream-list {
+      .status-link,
+      .status-link:hover {
+        text-decoration: none;
+      }
+
       table {
         margin-top: 3rem;
         table-layout: fixed;
@@ -38,22 +34,14 @@
         text-align: right;
 
         > * {
-          visibility: hidden;
           margin-left: 1em;
         }
-      }
-
-      a:hover {
-        text-decoration: none;
       }
     }
 
     tr:hover {
-      background-color: #f0f0f0;
+      background-color: var(--color-bg-contrast-subtle);
 
-      .action > * {
-        visibility: visible;
-      }
     }
   }
 }

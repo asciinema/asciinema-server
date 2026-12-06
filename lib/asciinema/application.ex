@@ -7,6 +7,7 @@ defmodule Asciinema.Application do
 
   @impl true
   def start(_type, _args) do
+    :ok = Asciinema.Recordings.Paths.validate_config!()
     :ok = Oban.Telemetry.attach_default_logger()
     :ok = Asciinema.ObanErrorReporter.configure()
     Logger.add_handlers(:asciinema)
@@ -35,7 +36,7 @@ defmodule Asciinema.Application do
       {Oban, oban_config()},
       # Start distributed registry
       {Horde.Registry, [name: Asciinema.Streaming.StreamRegistry, keys: :unique, members: :auto]},
-      Asciinema.Streaming.StreamSupervisor,
+      {DynamicSupervisor, name: Asciinema.Streaming.StreamSupervisor, strategy: :one_for_one},
       # Start rate limiter
       {PlugAttack.Storage.Ets, name: AsciinemaWeb.PlugAttack.Storage, clean_period: 60_000},
       # Start the public endpoint

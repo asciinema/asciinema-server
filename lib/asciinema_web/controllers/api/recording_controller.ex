@@ -1,7 +1,7 @@
 defmodule AsciinemaWeb.Api.RecordingController do
   use AsciinemaWeb, :controller
   use Asciinema.Config
-  alias Asciinema.{Recordings, Accounts}
+  alias Asciinema.{Accounts, Recordings}
   alias AsciinemaWeb.Api.AuthError
   alias AsciinemaWeb.Plug.Authz
 
@@ -34,6 +34,9 @@ defmodule AsciinemaWeb.Api.RecordingController do
         |> put_resp_header("location", url(~p"/a/#{asciicast}"))
         |> render(:show, asciicast: asciicast)
 
+      {:error, :invalid_store_path} ->
+        raise Asciinema.FileStore.InvalidPathError
+
       {:error, reason} ->
         conn
         |> put_status(:unprocessable_entity)
@@ -59,9 +62,7 @@ defmodule AsciinemaWeb.Api.RecordingController do
     asciicast = conn.assigns.asciicast
     {:ok, _} = Recordings.delete_asciicast(asciicast)
 
-    conn
-    |> put_status(:no_content)
-    |> render(:deleted)
+    send_resp(conn, :no_content, "")
   end
 
   defp get_user_agent(conn) do

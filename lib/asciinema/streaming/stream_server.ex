@@ -2,9 +2,9 @@ defmodule Asciinema.Streaming.StreamServer do
   use GenServer, restart: :temporary
   use Asciinema.Config
   alias Asciinema.Asciicast.V3
+  alias Asciinema.{Colors, FileStore, PubSub, Streaming, Vt}
   alias Asciinema.Streaming.ViewerTracker
   alias Asciinema.Workers.CreateStreamRecording
-  alias Asciinema.{Colors, FileStore, PubSub, Streaming, Vt}
   require Logger
 
   defmodule Update do
@@ -17,21 +17,29 @@ defmodule Asciinema.Streaming.StreamServer do
     GenServer.start_link(__MODULE__, stream_id, name: via_tuple(stream_id))
   end
 
-  def claim(stream_id) do
-    GenServer.call(via_tuple(stream_id), :claim)
-  end
-
-  def reset(stream_id, args, user_agent) do
-    payload = %{args: args, user_agent: user_agent}
-    GenServer.call(via_tuple(stream_id), {:reset, payload})
+  @doc "Ensures a broadcaster exists and resets it after validating the producer's admission."
+  def reset(stream_id, run_token, args, user_agent, protocol \\ nil) do
+    with {:ok, pid} <- ensure_server(stream_id) do
+      call(pid, {:reset, run_token, args, user_agent, protocol})
+    end
   end
 
   def event(stream_id, event_type, payload) do
-    GenServer.call(via_tuple(stream_id), {:event, {event_type, payload}})
+    call(via_tuple(stream_id), {:event, {event_type, payload}})
   end
 
   def heartbeat(stream_id) do
-    GenServer.call(via_tuple(stream_id), :heartbeat)
+    call(via_tuple(stream_id), :heartbeat)
+  end
+
+  # Finishing waits for terminate/2 to stage the recording.
+  def finish(stream_id), do: call(via_tuple(stream_id), :finish, 60_000)
+
+  defp call(server, message, timeout \\ 5_000) do
+    GenServer.call(server, message, timeout)
+  catch
+    :exit, {reason, _} when reason in [:noproc, :normal, :shutdown, :stream_not_found] ->
+      {:error, :stream_unavailable}
   end
 
   def subscribe(stream_id, types) when is_list(types) do
@@ -55,13 +63,23 @@ defmodule Asciinema.Streaming.StreamServer do
   def init(stream_id) do
     Logger.info("stream/#{stream_id}: init")
 
-    Process.send_after(self(), :update_schema, 1_000)
-    ViewerTracker.subscribe(stream_id)
-    viewer_count = ViewerTracker.count(stream_id)
-    stream = Streaming.get_stream(stream_id)
+    case Streaming.get_stream_startup_info(stream_id) do
+      nil ->
+        {:stop, :stream_not_found}
 
-    state = %{
+      stream ->
+        ViewerTracker.subscribe(stream_id)
+        Process.send_after(self(), :update_schema, 1_000)
+        {:ok, reschedule_shutdown(new_state(stream))}
+    end
+  end
+
+  defp new_state(stream) do
+    %{
+      # The full stream is loaded only after a reset is accepted.
       stream: stream,
+      # The last accepted run, not the database's pending admission.
+      run_token: nil,
       stream_id: stream.id,
       producer: nil,
       vt: nil,
@@ -71,54 +89,74 @@ defmodule Asciinema.Streaming.StreamServer do
       base_stream_time: 0,
       last_stream_time: nil,
       last_event_time: nil,
-      user_agent: nil,
       path: nil,
       writer: nil,
+      recording_metadata: nil,
       shutdown_timer: nil,
-      viewer_count: viewer_count
+      viewer_count: ViewerTracker.count(stream.id)
     }
-
-    state = reschedule_shutdown(state)
-
-    {:ok, state}
   end
 
   @impl true
-  def handle_call(:claim, {pid, _} = _from, state) do
-    state = reschedule_shutdown(state)
+  def handle_call({:reset, run_token, args, user_agent, protocol}, {pid, _}, state) do
+    %{time: time, last_id: last_id, term_size: {cols, rows}} = args
+    theme = args[:term_theme]
 
-    {:reply, :ok, %{state | producer: pid}}
+    fields = [
+      {:protocol, protocol}
+      | schema_changes_for_reset(time, {cols, rows}, user_agent, theme)
+    ]
+
+    case Streaming.reset_stream(state.stream_id, run_token, fields) do
+      {:ok, stream} ->
+        continue_recording? =
+          last_id != 0 and run_token == state.run_token and last_id == state.last_event_id
+
+        base_stream_time =
+          cond do
+            continue_recording? -> state.base_stream_time
+            is_nil(state.producer) and last_id == 0 -> 0
+            true -> time
+          end
+
+        state = if continue_recording?, do: state, else: end_recording(state)
+
+        state =
+          %{
+            state
+            | stream: stream,
+              producer: pid,
+              run_token: run_token,
+              theme: theme,
+              base_stream_time: base_stream_time,
+              last_event_id: last_id
+          }
+          |> reset_vt(cols, rows, args[:term_init])
+          |> update_last_stream_time(time)
+
+        state =
+          if continue_recording? do
+            state
+          else
+            start_recording(state, cols, rows, args[:term_init], theme)
+          end
+
+        state = reschedule_shutdown(state)
+
+        publish(state.stream_id, :metadata, state.stream)
+        publish(state.stream_id, :reset, args)
+
+        {:reply, :ok, state}
+
+      {:error, reason} ->
+        {:reply, {:error, reason}, state}
+    end
   end
 
   def handle_call(_message, {pid1, _}, %{producer: pid2} = state) when pid1 != pid2 do
     Logger.info("stream/#{state.stream_id}: rejecting call from non-owner producer")
 
     {:reply, {:error, :ownership_lost}, state}
-  end
-
-  def handle_call({:reset, payload}, _from, state) do
-    %{args: args, user_agent: user_agent} = payload
-    %{time: time, last_id: last_id, term_size: {cols, rows}} = args
-    theme = args[:term_theme]
-    schema_changes = schema_changes_for_reset(time, {cols, rows}, user_agent, theme)
-
-    state =
-      %{state | theme: theme, user_agent: user_agent}
-      |> reset_vt(cols, rows)
-      |> update_base_stream_time(last_id, time)
-      |> update_last_stream_time(time)
-      |> update_schema(schema_changes)
-      |> restart_recording(last_id, cols, rows, args[:term_init], theme)
-      |> save_event_id(last_id)
-
-    if term_init = args[:term_init] do
-      Vt.feed(state.vt, term_init)
-    end
-
-    publish(state.stream_id, :metadata, state.stream)
-    publish(state.stream_id, :reset, args)
-
-    {:reply, :ok, state}
   end
 
   def handle_call({:event, {:output, data}}, _from, state) do
@@ -190,13 +228,15 @@ defmodule Asciinema.Streaming.StreamServer do
   end
 
   def handle_call(:heartbeat, _from, state) do
-    state = reschedule_shutdown(state)
+    {:reply, :ok, reschedule_shutdown(state)}
+  end
 
-    {:reply, :ok, state}
+  def handle_call(:finish, _from, state) do
+    {:stop, :normal, :ok, state}
   end
 
   @impl true
-  def handle_cast({:info, _from}, %{last_stream_time: nil} = state), do: {:noreply, state}
+  def handle_cast({:info, _pid}, %{producer: nil} = state), do: {:noreply, state}
 
   def handle_cast({:info, pid}, state) do
     stream_time = current_stream_time(state.last_stream_time, state.last_event_time)
@@ -223,7 +263,7 @@ defmodule Asciinema.Streaming.StreamServer do
     {:noreply, %{state | viewer_count: c}}
   end
 
-  def handle_info(:update_schema, %{vt_size: nil} = state) do
+  def handle_info(:update_schema, %{producer: nil} = state) do
     Process.send_after(self(), :update_schema, @update_schema_interval)
 
     {:noreply, state}
@@ -241,25 +281,26 @@ defmodule Asciinema.Streaming.StreamServer do
       )
 
     publish(state.stream_id, :metadata, state.stream)
-
     {:noreply, state}
   end
 
-  def handle_info(:shutdown, state) do
+  def handle_info({:timeout, timer, :shutdown}, %{shutdown_timer: timer} = state) do
     Logger.info("stream/#{state.stream_id}: shutting down due to missing heartbeats")
-
     {:stop, :normal, state}
   end
+
+  def handle_info({:timeout, _timer, :shutdown}, state), do: {:noreply, state}
 
   @impl true
   def terminate(reason, state) do
     Logger.info("stream/#{state.stream_id}: terminating (#{inspect(reason)})")
-    Logger.debug("stream/#{state.stream_id}: state: #{inspect(state)}")
 
-    time = current_stream_time(state.last_stream_time, state.last_event_time) || 0
-    publish(state.stream_id, :end, %{time: time})
-    update_schema(state, live: false, current_viewer_count: 0)
-    end_recording(state)
+    # A server whose first reset was rejected never hosted a broadcast.
+    if state.producer do
+      publish(state.stream_id, :end, %{})
+      update_schema(state, live: false, current_viewer_count: 0)
+      end_recording(state)
+    end
 
     :ok
   end
@@ -271,24 +312,30 @@ defmodule Asciinema.Streaming.StreamServer do
   defp via_tuple(stream_id),
     do: {:via, Horde.Registry, {Asciinema.Streaming.StreamRegistry, stream_id}}
 
-  defp update_base_stream_time(state, client_last_event_id, time) do
-    if client_last_event_id == state.last_event_id do
-      state
-    else
-      %{state | base_stream_time: time}
+  defp ensure_server(stream_id) do
+    case GenServer.whereis(via_tuple(stream_id)) do
+      nil ->
+        case DynamicSupervisor.start_child(
+               Asciinema.Streaming.StreamSupervisor,
+               {__MODULE__, stream_id}
+             ) do
+          {:error, {:already_started, pid}} -> {:ok, pid}
+          result -> result
+        end
+
+      pid ->
+        {:ok, pid}
     end
   end
 
   defp update_last_stream_time(state, time) do
-    %{state | last_stream_time: time, last_event_time: Timex.now()}
+    %{state | last_stream_time: time, last_event_time: DateTime.utc_now()}
   end
 
   defp update_schema(state, fields) do
-    stream = Streaming.update_stream(state.stream, fields)
-
+    stream = Streaming.persist_broadcast_state!(state.stream, fields)
     %{state | stream: stream}
   rescue
-    # The stream row have been deleted
     Ecto.StaleEntryError -> state
   end
 
@@ -304,27 +351,14 @@ defmodule Asciinema.Streaming.StreamServer do
 
   defp topic_name(stream_id, type), do: "stream:#{stream_id}:#{type}"
 
-  defp reset_vt(state, cols, rows) do
+  defp reset_vt(state, cols, rows, term_init) do
     {:ok, vt} = Vt.new(cols, rows, 100)
 
-    %{state | vt: vt, vt_size: {cols, rows}}
-  end
-
-  defp restart_recording(
-         state,
-         client_last_event_id,
-         cols,
-         rows,
-         term_init,
-         theme
-       ) do
-    if client_last_event_id == state.last_event_id and client_last_event_id != 0 do
-      state
-    else
-      state
-      |> end_recording()
-      |> start_recording(cols, rows, term_init, theme)
+    if term_init do
+      Vt.feed(vt, term_init)
     end
+
+    %{state | vt: vt, vt_size: {cols, rows}}
   end
 
   defp start_recording(state, cols, rows, term_init, theme) do
@@ -366,20 +400,16 @@ defmodule Asciinema.Streaming.StreamServer do
         )
     end
 
-    %{state | path: nil, writer: nil}
+    %{state | path: nil, writer: nil, recording_metadata: nil}
   end
 
   defp enqueue_finalization(state, file_store_path) do
-    %{
+    Map.merge(state.recording_metadata, %{
       user_id: state.stream.user_id,
       stream_id: state.stream_id,
       file_store_path: file_store_path,
-      user_agent: state.user_agent,
-      term_bold_is_bright: state.stream.term_bold_is_bright,
-      term_adaptive_palette: state.stream.term_adaptive_palette,
-      term_cursor_mode: state.stream.term_cursor_mode,
-      keystroke_overlay: state.stream.keystroke_overlay
-    }
+      user_agent: state.stream.user_agent
+    })
     |> CreateStreamRecording.new()
     |> Oban.insert!()
   end
@@ -402,7 +432,7 @@ defmodule Asciinema.Streaming.StreamServer do
          theme
        ) do
     path = Briefly.create!()
-    timestamp = Timex.to_unix(Timex.now())
+    timestamp = DateTime.to_unix(DateTime.utc_now())
 
     {:ok, writer} =
       V3.create(path, {cols, rows},
@@ -414,13 +444,23 @@ defmodule Asciinema.Streaming.StreamServer do
         timestamp: timestamp
       )
 
-    if term_init in [nil, ""] do
-      %{state | path: path, writer: writer}
-    else
-      {:ok, writer} = V3.write_event(writer, 0, "o", term_init)
+    writer =
+      if term_init in [nil, ""] do
+        writer
+      else
+        {:ok, writer} = V3.write_event(writer, 0, "o", term_init)
+        writer
+      end
 
-      %{state | path: path, writer: writer}
-    end
+    metadata =
+      Map.take(state.stream, [
+        :term_bold_is_bright,
+        :term_adaptive_palette,
+        :term_cursor_mode,
+        :keystroke_overlay
+      ])
+
+    %{state | path: path, writer: writer, recording_metadata: metadata}
   end
 
   defp write_asciicast_event(%{writer: nil} = state, _time, _type, _data), do: state
@@ -438,21 +478,20 @@ defmodule Asciinema.Streaming.StreamServer do
       Process.cancel_timer(state.shutdown_timer)
     end
 
-    timer = Process.send_after(self(), :shutdown, state.stream.offline_grace_period * 1000)
+    timer =
+      :erlang.start_timer(state.stream.offline_grace_period * 1000, self(), :shutdown)
 
     %{state | shutdown_timer: timer}
   end
 
-  defp current_stream_time(nil, nil), do: nil
-
   defp current_stream_time(last_stream_time, last_event_time) do
-    last_stream_time + Timex.diff(Timex.now(), last_event_time, :microseconds)
+    last_stream_time + DateTime.diff(DateTime.utc_now(), last_event_time, :microsecond)
   end
 
   defp schema_changes_for_reset(time, {cols, rows}, user_agent, theme) do
     fields = [
       [
-        last_started_at: Timex.shift(Timex.now(), microseconds: -time),
+        last_started_at: DateTime.add(DateTime.utc_now(), -time, :microsecond),
         term_cols: cols,
         term_rows: rows,
         user_agent: user_agent

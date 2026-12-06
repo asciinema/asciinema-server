@@ -5,27 +5,21 @@ defmodule Asciinema.FileStore.Local do
 
   @impl true
   def uri(path) do
-    abs_path =
-      path
-      |> full_path()
-      |> Path.expand()
-
-    "file://" <> abs_path
+    with {:ok, abs_path} <- full_path(path) do
+      "file://" <> abs_path
+    end
   end
 
   @impl true
   def put_file(dst_path, src_local_path, _content_type) do
-    full_dst_path = full_path(dst_path)
-    parent_dir = Path.dirname(full_dst_path)
+    with {:ok, full_dst_path} <- full_path(dst_path),
+         :ok <- File.mkdir_p(Path.dirname(full_dst_path)) do
+      # Temp file in same directory ensures same filesystem for atomic rename
+      tmp_path = "#{full_dst_path}.#{System.unique_integer([:positive])}.tmp"
 
-    # Temp file in same directory ensures same filesystem for atomic rename
-    tmp_path = "#{full_dst_path}.#{System.unique_integer([:positive])}.tmp"
-
-    with :ok <- File.mkdir_p(parent_dir) do
       try do
-        with {:ok, _} <- File.copy(src_local_path, tmp_path),
-             :ok <- File.rename(tmp_path, full_dst_path) do
-          :ok
+        with {:ok, _} <- File.copy(src_local_path, tmp_path) do
+          File.rename(tmp_path, full_dst_path)
         end
       after
         # Clean up temp file if it still exists
@@ -36,19 +30,31 @@ defmodule Asciinema.FileStore.Local do
 
   @impl true
   def move_file(from_path, to_path) do
-    full_from_path = full_path(from_path)
-    full_to_path = full_path(to_path)
-    parent_dir = Path.dirname(full_to_path)
-    :ok = File.mkdir_p(parent_dir)
-    File.rename(full_from_path, full_to_path)
+    with {:ok, full_from_path} <- full_path(from_path),
+         {:ok, full_to_path} <- full_path(to_path),
+         :ok <- File.mkdir_p(Path.dirname(full_to_path)) do
+      File.rename(full_from_path, full_to_path)
+    end
   end
 
   @impl true
   def delete_file(path) do
-    File.rm(full_path(path))
+    with {:ok, full_path} <- full_path(path) do
+      File.rm(full_path)
+    end
   end
 
-  defp full_path(path), do: Path.join(base_path(), path)
+  defp full_path(path) do
+    root = Path.expand(config(:path))
 
-  defp base_path, do: config(:path)
+    # Reject dot segments rather than letting safe_relative/2 normalize them.
+    with :relative <- Path.type(path),
+         false <- String.contains?(path, "\0"),
+         false <- Enum.any?(Path.split(path), &(&1 in [".", ".."])),
+         {:ok, relative_path} when relative_path != "" <- Path.safe_relative(path, root) do
+      {:ok, Path.join(root, relative_path)}
+    else
+      _ -> {:error, :invalid_store_path}
+    end
+  end
 end

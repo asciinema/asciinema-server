@@ -13,6 +13,25 @@ defmodule Asciinema.Workers.CreateStreamRecordingTest do
   @empty_cast_fixture "test/fixtures/3/no-events.cast"
 
   describe "perform/1" do
+    @tag :tmp_dir
+    test "cancels an unsafe staged path without touching the file", %{tmp_dir: tmp_dir} do
+      Asciinema.AppEnv.put(Asciinema.FileStore.Local, path: Path.join(tmp_dir, "store"))
+      outside_path = Path.join(tmp_dir, "outside.cast")
+      File.cp!(@cast_fixture, outside_path)
+      original = File.read!(outside_path)
+      user = insert(:user)
+
+      assert {:cancel, :invalid_store_path} =
+               perform_job(CreateStreamRecording, %{
+                 "user_id" => user.id,
+                 "stream_id" => nil,
+                 "file_store_path" => "../outside.cast"
+               })
+
+      assert [] = asciicasts_for(user)
+      assert File.read!(outside_path) == original
+    end
+
     test "creates a recording from a staged capture and deletes the staged file" do
       user = insert(:user)
       stream = insert(:stream, user: user)

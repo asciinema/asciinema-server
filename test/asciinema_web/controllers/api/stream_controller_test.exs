@@ -1,7 +1,7 @@
 defmodule AsciinemaWeb.Api.StreamControllerTest do
   use AsciinemaWeb.ConnCase, async: true
   import Asciinema.Factory
-  alias Asciinema.Accounts
+  alias Asciinema.{Accounts, Repo, Streaming}
 
   @next_link_regex ~r/<([^>]+)>; rel="next"/
 
@@ -338,7 +338,11 @@ defmodule AsciinemaWeb.Api.StreamControllerTest do
 
       conn = post(conn, ~p"/api/v1/streams", %{"live" => true})
 
-      assert json_response(conn, 200)
+      assert %{"live" => true, "run_token" => token, "ws_producer_url" => ws_url} =
+               json_response(conn, 200)
+
+      assert is_binary(token)
+      assert %{"run_token" => ^token} = URI.decode_query(URI.parse(ws_url).query)
     end
 
     @tag user: [live_stream_limit: 0]
@@ -500,9 +504,69 @@ defmodule AsciinemaWeb.Api.StreamControllerTest do
       insert(:stream, user: cli.user, live: true)
       stream = insert(:stream, user: cli.user, live: false)
 
-      conn = put(conn, ~p"/api/v1/streams/#{stream.id}", %{"live" => true})
+      conn =
+        put(conn, ~p"/api/v1/streams/#{stream.id}", %{"live" => true, "title" => "Going live"})
 
-      assert %{"live" => true} = json_response(conn, 200)
+      assert %{"live" => true, "title" => "Going live", "run_token" => token} =
+               json_response(conn, 200)
+
+      assert is_binary(token)
+    end
+
+    @tag user: [live_stream_limit: 1]
+    test "expiry frees capacity without superseding the run", %{conn: conn, cli: cli} do
+      stream = insert(:stream, user: cli.user)
+      path = ~p"/api/v1/streams/#{stream.id}"
+
+      assert %{"run_token" => token, "ws_producer_url" => url} =
+               conn |> patch(path, %{"live" => true}) |> json_response(200)
+
+      stream
+      |> Ecto.Changeset.change(last_activity_at: ~U[2020-01-01 00:00:00Z])
+      |> Repo.update!()
+
+      assert Streaming.mark_inactive_streams_offline() == 1
+      occupied = insert(:stream, user: cli.user, live: true)
+      resume = %{"live" => true, "run_token" => token}
+
+      assert %{"type" => "live_stream_limit_reached"} =
+               conn |> patch(path, resume) |> json_response(422)
+
+      Repo.delete!(occupied)
+
+      for _ <- 1..2 do
+        assert %{"live" => true, "run_token" => ^token, "ws_producer_url" => ^url} =
+                 conn |> patch(path, resume) |> json_response(200)
+      end
+    end
+
+    test "another start supersedes the run but a metadata update does not", %{
+      conn: conn,
+      cli: cli
+    } do
+      stream = insert(:stream, user: cli.user)
+      path = ~p"/api/v1/streams/#{stream.id}"
+
+      assert %{"run_token" => old_token} =
+               conn |> patch(path, %{"live" => true}) |> json_response(200)
+
+      assert %{"run_token" => ^old_token, "title" => "New title"} =
+               conn |> patch(path, %{"title" => "New title"}) |> json_response(200)
+
+      assert %{"run_token" => new_token} =
+               conn |> patch(path, %{"live" => true}) |> json_response(200)
+
+      assert new_token != old_token
+
+      assert %{"type" => "run_superseded"} =
+               conn
+               |> patch(path, %{"live" => true, "run_token" => old_token})
+               |> json_response(409)
+
+      assert %{"run_token" => ^new_token} =
+               conn
+               |> patch(path, %{"live" => true, "run_token" => new_token})
+               |> json_response(200)
     end
 
     @tag user: [live_stream_limit: 2]
@@ -584,7 +648,7 @@ defmodule AsciinemaWeb.Api.StreamControllerTest do
 
       conn = delete(conn, ~p"/api/v1/streams/#{stream.id}")
 
-      assert json_response(conn, 204)
+      assert response(conn, 204) == ""
     end
 
     test "succeeds when deleting own stream using public token", %{conn: conn, cli: cli} do
@@ -592,7 +656,7 @@ defmodule AsciinemaWeb.Api.StreamControllerTest do
 
       conn = delete(conn, ~p"/api/v1/streams/foobar1234567890")
 
-      assert json_response(conn, 204)
+      assert response(conn, 204) == ""
     end
 
     test "fails when stream belongs to another user", %{conn: conn} do

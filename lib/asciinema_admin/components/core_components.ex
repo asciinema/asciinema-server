@@ -44,15 +44,15 @@ defmodule AsciinemaAdmin.CoreComponents do
 
   def button(assigns) do
     tag = if Map.get(assigns.rest, :href), do: :a, else: :button
-    assigns = assign(assigns, :tag, tag)
+    rest = if tag == :button, do: Map.put(assigns.rest, :type, assigns.type), else: assigns.rest
+
+    assigns =
+      assigns
+      |> assign(:tag, tag)
+      |> assign(:rest, rest)
 
     ~H"""
-    <.dynamic_tag
-      tag_name={"#{@tag}"}
-      class={["btn", "btn-#{@variant}", @class]}
-      type={if @tag == :button, do: @type}
-      {@rest}
-    >
+    <.dynamic_tag tag_name={"#{@tag}"} class={["btn", "btn-#{@variant}", @class]} {@rest}>
       {render_slot(@inner_block)}
     </.dynamic_tag>
     """
@@ -369,11 +369,11 @@ defmodule AsciinemaAdmin.CoreComponents do
   def time_ago(assigns) do
     ~H"""
     <time
-      datetime={Timex.format!(@time, "{ISO:Extended:Z}")}
-      title={Timex.format!(@time, "{RFC1123z}")}
+      datetime={DateTime.to_iso8601(@time)}
+      title={AsciinemaWeb.ApplicationView.rfc_1123(@time)}
       {@rest}
     >
-      {Timex.from_now(@time)}
+      {AsciinemaWeb.ApplicationView.relative_time(@time)}
     </time>
     """
   end
@@ -428,18 +428,10 @@ defmodule AsciinemaAdmin.CoreComponents do
   attr :medium, :any, required: true
 
   def term_theme_style(assigns) do
-    assigns = assign(assigns, :theme, Asciinema.Media.theme(assigns.medium))
+    assigns = assign(assigns, :theme, Asciinema.Media.player_theme(assigns.medium))
 
     ~H"""
-    <style>
-      .admin-player div.ap-player {
-        --term-color-foreground: <%= @theme.fg %>;
-        --term-color-background: <%= @theme.bg %>;
-        <%= for {c, i} <- Enum.with_index(Tuple.to_list(@theme.palette)) do %>
-        --term-color-<%= i %>: <%= c %>;
-        <% end %>
-      }
-    </style>
+    <AsciinemaWeb.TerminalTheme.style theme={@theme} selector=".admin-player div.ap-player" />
     """
   end
 

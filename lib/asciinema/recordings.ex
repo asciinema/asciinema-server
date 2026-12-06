@@ -96,6 +96,9 @@ defmodule Asciinema.Recordings do
           end,
           40_000
         )
+
+      {:error, _} = error ->
+        error
     end
   end
 
@@ -106,6 +109,9 @@ defmodule Asciinema.Recordings do
     case fetch_cast_path(asciicast) do
       {:ok, path} ->
         path
+
+      {:error, :invalid_store_path} ->
+        raise FileStore.InvalidPathError
 
       {:error, error} ->
         raise error
@@ -491,6 +497,7 @@ defmodule Asciinema.Recordings do
   def stream(%Query{} = spec) do
     spec
     |> query()
+    |> Ecto.Queryable.to_query()
     |> stream()
   end
 
@@ -499,6 +506,15 @@ defmodule Asciinema.Recordings do
     |> maybe_preload([:user])
     |> Repo.pages(100)
     |> Stream.flat_map(& &1)
+  end
+
+  def stream_ids(%Query{} = spec) do
+    spec
+    |> query()
+    |> select([a], %{id: a.id})
+    |> Repo.pages(100)
+    |> Stream.flat_map(& &1)
+    |> Stream.map(& &1.id)
   end
 
   def uncompressed_asciicast_ids_stream do
@@ -843,6 +859,7 @@ defmodule Asciinema.Recordings do
       less_than_or_equal_to: @max_term_rows
     )
     |> validate_number(:idle_time_limit, greater_than: 0.0)
+    |> validate_number(:speed, greater_than: 0.0)
     |> validate_inclusion(:term_theme_name, Themes.terminal_themes() ++ ["original"])
     |> validate_number(:term_line_height,
       greater_than_or_equal_to: 1.0,
@@ -897,9 +914,21 @@ defmodule Asciinema.Recordings do
   def delete_asciicast(asciicast) do
     with {:ok, asciicast} <- Repo.delete(asciicast) do
       case FileStore.delete_file(asciicast.path) do
-        :ok -> {:ok, asciicast}
-        {:error, :enoent} -> {:ok, asciicast}
-        otherwise -> otherwise
+        :ok ->
+          {:ok, asciicast}
+
+        {:error, :enoent} ->
+          {:ok, asciicast}
+
+        {:error, :invalid_store_path} ->
+          Logger.warning(
+            "deleted recording #{asciicast.id} without removing unsafe storage path #{inspect(asciicast.path)}"
+          )
+
+          {:ok, asciicast}
+
+        otherwise ->
+          otherwise
       end
     end
   end
@@ -909,21 +938,23 @@ defmodule Asciinema.Recordings do
   def compress_asciicast(%Asciicast{} = asciicast) do
     asciicast = Repo.preload(asciicast, :user)
     old_store_path = asciicast.path
-    source_path = get_cast_path!(asciicast)
-    {zst_path, changeset} = compress_file(source_path, asciicast)
-    {new_store_path, changeset} = assign_store_path(changeset)
-    :ok = save_file(zst_path, new_store_path)
-    _ = File.rm(zst_path)
 
-    try do
-      asciicast = Repo.update!(changeset)
-      maybe_delete_file(old_store_path)
+    with {:ok, source_path} <- fetch_cast_path(asciicast),
+         {zst_path, changeset} = compress_file(source_path, asciicast),
+         {new_store_path, changeset} = assign_store_path(changeset),
+         :ok <- save_file(zst_path, new_store_path) do
+      _ = File.rm(zst_path)
 
-      {:ok, asciicast}
-    rescue
-      error ->
-        maybe_delete_file(new_store_path)
-        reraise error, __STACKTRACE__
+      try do
+        asciicast = Repo.update!(changeset)
+        maybe_delete_file(old_store_path)
+
+        {:ok, asciicast}
+      rescue
+        error ->
+          maybe_delete_file(new_store_path)
+          reraise error, __STACKTRACE__
+      end
     end
   end
 
@@ -1222,6 +1253,7 @@ defmodule Asciinema.Recordings do
     :ok
   end
 
+  @doc "Returns the migrated recording, or {:error, reason} if storage rejects the move."
   def migrate_file(id) when is_integer(id) do
     id
     |> get_asciicast()
@@ -1235,15 +1267,16 @@ defmodule Asciinema.Recordings do
     if cur_path != new_path do
       changeset = change(asciicast, path: new_path)
 
-      {:ok, asciicast} =
-        Repo.transact(fn ->
-          asciicast = Repo.update!(changeset)
-          :ok = FileStore.move_file(cur_path, new_path)
+      case Repo.transact(fn ->
+             asciicast = Repo.update!(changeset)
 
-          {:ok, asciicast}
-        end)
-
-      asciicast
+             with :ok <- FileStore.move_file(cur_path, new_path) do
+               {:ok, asciicast}
+             end
+           end) do
+        {:ok, asciicast} -> asciicast
+        {:error, _} = error -> error
+      end
     else
       asciicast
     end
@@ -1256,7 +1289,7 @@ defmodule Asciinema.Recordings do
         on: a.user_id == u.id,
         where: a.archivable and is_nil(a.archived_at) and a.inserted_at < ^t
 
-    {count, _} = Repo.update_all(query, set: [archived_at: Timex.now()])
+    {count, _} = Repo.update_all(query, set: [archived_at: DateTime.utc_now()])
 
     count
   end
@@ -1273,7 +1306,7 @@ defmodule Asciinema.Recordings do
 
   def reassign_asciicasts(src_user_id, dst_user_id) do
     q = from(a in Asciicast, where: a.user_id == ^src_user_id)
-    Repo.update_all(q, set: [user_id: dst_user_id, updated_at: Timex.now()])
+    Repo.update_all(q, set: [user_id: dst_user_id, updated_at: DateTime.utc_now()])
   end
 
   defp generate_secret_token, do: Crypto.random_token(@secret_token_length)

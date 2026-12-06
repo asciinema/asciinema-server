@@ -1,6 +1,15 @@
+<link
+  rel="alternate"
+  type="application/json+oembed"
+  href={stream_oembed_url(@stream, :json)}
+/>
+<link rel="alternate" type="text/xml+oembed" href={stream_oembed_url(@stream, :xml)} />
+
 <%= if @stream.visibility != :public do %>
   <meta name="robots" content="noindex, nofollow" />
   <meta name="referrer" content="origin" />
 <% end %>
 
-<.theme_style theme={theme(@stream)} />
+<AsciinemaWeb.TerminalTheme.style theme={
+  Media.player_theme(@stream, Keyword.get(@player_opts, :theme))
+} />

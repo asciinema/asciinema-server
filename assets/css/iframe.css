@@ -3,6 +3,10 @@
  * Only loads fonts/player CSS needed by the embed.
  * ========================================================================== */
 
+/* == Foundation == */
+
+@import "./foundation/_variables.css";
+
 /* == Font/player imports == */
 
 @import "../node_modules/asciinema-player/dist/bundle/asciinema-player.css";
@@ -13,11 +17,35 @@
 /* == Embed body == */
 
 body.iframe {
-  color: #333;
+  color: var(--color-text-default);
   background-color: transparent;
   padding: 0;
   margin: 0;
   font-family: sans-serif;
+
+  #player {
+    width: 100%;
+  }
+
+  .ap-player {
+    border-radius: 0;
+    box-shadow: none;
+  }
+
+  &.fit-both {
+    display: flex;
+    flex-direction: column;
+    height: 100vh;
+
+    #player {
+      flex: 1;
+      min-height: 0;
+    }
+
+    .powered {
+      flex-shrink: 0;
+    }
+  }
 
   .powered {
     margin: 8px 0 0 0;

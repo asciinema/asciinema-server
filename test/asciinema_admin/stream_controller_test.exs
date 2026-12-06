@@ -42,6 +42,15 @@ defmodule AsciinemaAdmin.StreamControllerTest do
   end
 
   describe "GET /admin/streams/:id" do
+    test "offers disconnect for an offline run that can still resume", %{conn: conn} do
+      stream = insert(:stream, live: false, run_token: "expired-run")
+
+      body = conn |> get(~p"/admin/streams/#{stream.id}") |> html_response(200)
+
+      assert body =~ ~s(/admin/streams/#{stream.id}/disconnect)
+      assert body =~ "Disconnect stream"
+    end
+
     test "renders the stream show page with player and recordings list", %{conn: conn} do
       stream = insert(:stream, title: "demo-stream")
       asciicast = insert(:asciicast, stream_id: stream.id, title: "recorded-from-stream")
@@ -172,13 +181,23 @@ defmodule AsciinemaAdmin.StreamControllerTest do
   end
 
   describe "POST /admin/streams/:id/disconnect" do
-    test "flashes 'not running' when no GenServer is registered", %{conn: conn} do
+    test "succeeds when there is no run to end", %{conn: conn} do
       stream = insert(:stream)
 
       conn = post(conn, ~p"/admin/streams/#{stream.id}/disconnect", %{})
 
       assert redirected_to(conn) == ~p"/admin/streams/#{stream.id}"
-      assert flash(conn, :info) =~ "not running"
+      assert flash(conn, :info) =~ "Stream disconnected"
+    end
+
+    test "ends a run when no GenServer is registered", %{conn: conn} do
+      stream = insert(:stream, live: true, run_token: "pending-run")
+
+      conn = post(conn, ~p"/admin/streams/#{stream.id}/disconnect", %{})
+
+      assert redirected_to(conn) == ~p"/admin/streams/#{stream.id}"
+      assert flash(conn, :info) =~ "Stream disconnected"
+      assert %{live: false, run_token: nil} = Repo.get!(Stream, stream.id)
     end
   end
 end

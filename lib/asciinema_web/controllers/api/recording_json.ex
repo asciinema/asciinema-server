@@ -1,7 +1,7 @@
 defmodule AsciinemaWeb.Api.RecordingJSON do
   use AsciinemaWeb, :json
-  alias AsciinemaWeb.UrlHelpers
   alias Asciinema.Accounts
+  alias AsciinemaWeb.UrlHelpers
   alias Ecto.Changeset
 
   def show(%{asciicast: asciicast, cli: cli}) do
@@ -19,8 +19,6 @@ defmodule AsciinemaWeb.Api.RecordingJSON do
       message: message(url, cli)
     }
   end
-
-  def deleted(_assigns), do: %{}
 
   def error(%{reason: reason} = assigns) do
     case reason do

@@ -19,5 +19,7 @@ defmodule Asciinema.Workers.UpdateFtsContent do
       {:error, _} = result -> result
       result -> {:error, result}
     end
+  rescue
+    Asciinema.FileStore.InvalidPathError -> {:cancel, :invalid_store_path}
   end
 end

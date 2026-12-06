@@ -4,6 +4,7 @@ defmodule Asciinema.Streaming.Stream do
   schema "streams" do
     field :public_token, :string
     field :producer_token, :string
+    field :run_token, :string, redact: true
     field :visibility, Ecto.Enum, values: ~w[private unlisted public]a, default: :unlisted
     field :term_cols, :integer
     field :term_rows, :integer

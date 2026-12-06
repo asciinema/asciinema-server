@@ -3,7 +3,7 @@ defmodule AsciinemaWeb.RecordingController do
   alias Asciinema.{FileCache, Gzip, Recordings, Zstd}
   alias Asciinema.Recordings.Asciicast
   alias Asciinema.Recordings.Query, as: RecordingQuery
-  alias AsciinemaWeb.{Authorization, PlayerOpts, PngGenerator, RecordingSVG}
+  alias AsciinemaWeb.{Authorization, EmbedScript, PlayerOpts, PngGenerator, RecordingSVG}
   alias AsciinemaWeb.FallbackController
 
   plug :require_current_user when action in [:edit, :update, :delete]
@@ -49,7 +49,7 @@ defmodule AsciinemaWeb.RecordingController do
           conn
           |> put_resp_header("content-type", "application/x-asciicast")
           |> put_resp_header("access-control-allow-origin", "*")
-          |> put_resp_header("vary", "accept-encoding")
+          |> prepend_resp_headers([{"vary", "accept-encoding"}])
           |> maybe_put_content_encoding(encoding)
           |> put_content_disposition(filename)
           |> send_file(200, path)
@@ -59,22 +59,16 @@ defmodule AsciinemaWeb.RecordingController do
           |> put_resp_header("retry-after", "5")
           |> send_resp(503, "")
 
+        {:error, :invalid_store_path} ->
+          raise Asciinema.FileStore.InvalidPathError
+
         {:error, error} ->
           raise error
       end
     end
   end
 
-  @js_max_age 60
-
-  def do_show(conn, "js", _asciicast) do
-    path = Application.app_dir(:asciinema, "priv/static/js/embed.js")
-
-    conn
-    |> put_resp_content_type("application/javascript")
-    |> put_resp_header("cache-control", "public, max-age=#{@js_max_age}")
-    |> send_file(200, path)
-  end
+  def do_show(conn, "js", _asciicast), do: EmbedScript.send(conn)
 
   def do_show(conn, "txt", asciicast) do
     if asciicast.archived_at do
@@ -88,7 +82,7 @@ defmodule AsciinemaWeb.RecordingController do
         {:ok, path} ->
           conn
           |> put_resp_header("content-type", "text/plain")
-          |> put_resp_header("vary", "accept-encoding")
+          |> prepend_resp_headers([{"vary", "accept-encoding"}])
           |> maybe_put_content_encoding(encoding)
           |> put_resp_header("content-disposition", "attachment; filename=#{asciicast.id}.txt")
           |> send_file(200, path)
@@ -122,7 +116,7 @@ defmodule AsciinemaWeb.RecordingController do
         |> put_resp_header("cache-control", "public, max-age=#{max_age}, must-revalidate")
         |> put_etag(cache_key)
         |> put_resp_header("access-control-allow-origin", "*")
-        |> put_resp_header("vary", "accept-encoding")
+        |> prepend_resp_headers([{"vary", "accept-encoding"}])
         |> maybe_put_content_encoding(encoding)
         |> put_resp_content_type("image/svg+xml; charset=utf-8")
 
@@ -206,7 +200,7 @@ defmodule AsciinemaWeb.RecordingController do
       send_resp(conn, 410, "")
     else
       conn
-      |> put_layout("simple.html")
+      |> put_layout(html: {AsciinemaWeb.LayoutView, :simple})
       |> render("gif.html",
         file_url: asciicast_file_url(asciicast),
         asciicast_id: asciicast.id
@@ -289,9 +283,10 @@ defmodule AsciinemaWeb.RecordingController do
       fn tmp_dir ->
         gz_path = Path.join(tmp_dir, Path.basename(source_path)) <> ".gz"
 
-        source_path
-        |> stream_path!(source_encoding)
-        |> Enum.into(Gzip.stream!(gz_path, @encoding_chunk_size))
+        _ =
+          source_path
+          |> stream_path!(source_encoding)
+          |> Enum.into(Gzip.stream!(gz_path, @encoding_chunk_size))
 
         gz_path
       end,
@@ -306,9 +301,10 @@ defmodule AsciinemaWeb.RecordingController do
       fn tmp_dir ->
         zst_path = Path.join(tmp_dir, Path.basename(source_path)) <> ".zst"
 
-        source_path
-        |> File.stream!([], @encoding_chunk_size)
-        |> Enum.into(Zstd.stream!(zst_path, @encoding_chunk_size))
+        _ =
+          source_path
+          |> File.stream!([], @encoding_chunk_size)
+          |> Enum.into(Zstd.stream!(zst_path, @encoding_chunk_size))
 
         zst_path
       end,
@@ -323,9 +319,10 @@ defmodule AsciinemaWeb.RecordingController do
       fn tmp_dir ->
         path = Path.join(tmp_dir, Path.rootname(Path.basename(source_path), ".zst"))
 
-        source_path
-        |> stream_path!(source_encoding)
-        |> Enum.into(File.stream!(path, [:write, :binary], @encoding_chunk_size))
+        _ =
+          source_path
+          |> stream_path!(source_encoding)
+          |> Enum.into(File.stream!(path, [:write, :binary], @encoding_chunk_size))
 
         path
       end,
@@ -476,8 +473,9 @@ defmodule AsciinemaWeb.RecordingController do
   def iframe(conn, params) do
     conn =
       conn
-      |> put_layout("iframe.html")
+      |> put_layout(html: {AsciinemaWeb.LayoutView, :iframe})
       |> delete_resp_header("x-frame-options")
+      |> put_resp_header("content-security-policy", "base-uri 'self'")
 
     if conn.assigns.asciicast.archived_at do
       conn

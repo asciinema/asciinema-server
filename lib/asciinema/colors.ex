@@ -55,8 +55,6 @@ defmodule Asciinema.Colors do
   end
 
   def rgb_to_hex(r, g, b), do: "##{to_hex_byte(r)}#{to_hex_byte(g)}#{to_hex_byte(b)}"
-  def rgb_to_hex({r, g, b}), do: rgb_to_hex(r, g, b)
-  def rgb_to_hex([r, g, b]), do: rgb_to_hex(r, g, b)
 
   def hex(r, g, b), do: "##{hex(r)}#{hex(g)}#{hex(b)}"
   def hex({r, g, b}), do: hex(r, g, b)

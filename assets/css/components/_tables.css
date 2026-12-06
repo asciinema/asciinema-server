@@ -4,10 +4,23 @@
 
 /* == Base table == */
 
+.table-scroll {
+  max-width: 100%;
+  overflow-x: auto;
+
+  .table {
+    min-width: 36rem;
+  }
+
+  .dropdown-menu {
+    position: static;
+  }
+}
+
 .table {
   width: 100%;
   margin-bottom: var(--space-4);
-  color: var(--color-text-primary);
+  color: var(--color-text-default);
   border-collapse: collapse;
 }
 
@@ -15,17 +28,26 @@
 .table td {
   padding: var(--space-3);
   vertical-align: top;
-  border-top: 1px solid var(--color-border-gray);
+  border-top: 1px solid var(--color-border);
 }
 
 .table thead th {
   vertical-align: bottom;
-  border-bottom: 2px solid var(--color-border-gray);
+  border-bottom: 2px solid var(--color-border);
   border-top: 0;
   font-weight: var(--font-weight-bold);
   text-align: left;
 }
 
 .table tbody + tbody {
-  border-top: 2px solid var(--color-border-gray);
+  border-top: 2px solid var(--color-border);
+}
+
+.table th {
+  font-size: 0.875rem;
+  font-weight: var(--font-weight-semibold);
+}
+
+.table td {
+  font-variant-numeric: tabular-nums;
 }

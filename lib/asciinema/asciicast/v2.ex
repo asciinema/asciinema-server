@@ -1,6 +1,9 @@
 defmodule Asciinema.Asciicast.V2 do
-  alias Asciinema.Colors
   alias Asciinema.Asciicast.{EventStream, Reader}
+  alias Asciinema.Colors
+
+  @max_cols 720
+  @max_rows 200
 
   defmodule Writer do
     @enforce_keys [:file]
@@ -32,7 +35,7 @@ defmodule Asciinema.Asciicast.V2 do
     with [cols, rows] <- String.split(data, "x"),
          {cols, ""} when cols > 0 <- Integer.parse(cols),
          {rows, ""} when rows > 0 <- Integer.parse(rows) do
-      [{time, "r", {cols, rows}}]
+      [{time, "r", {min(cols, @max_cols), min(rows, @max_rows)}}]
     else
       _ -> []
     end
@@ -57,7 +60,7 @@ defmodule Asciinema.Asciicast.V2 do
         command: header["command"],
         duration: stats.duration,
         event_count: stats.event_count,
-        recorded_at: header["timestamp"] && Timex.from_unix(header["timestamp"]),
+        recorded_at: from_unix(header["timestamp"]),
         title: header["title"],
         env: header["env"] || %{},
         idle_time_limit: header["idle_time_limit"],
@@ -83,6 +86,9 @@ defmodule Asciinema.Asciicast.V2 do
 
       {:ok, %{"version" => version}} ->
         {:error, {:invalid_version, version}}
+
+      {:ok, _} ->
+        {:error, :invalid_format}
 
       {:error, %Jason.DecodeError{}} ->
         {:error, :invalid_format}
@@ -196,4 +202,13 @@ defmodule Asciinema.Asciicast.V2 do
   end
 
   def close(%Writer{file: file}), do: File.close(file)
+
+  defp from_unix(ts) when is_integer(ts) do
+    case DateTime.from_unix(ts) do
+      {:ok, time} -> time
+      {:error, _} -> nil
+    end
+  end
+
+  defp from_unix(_), do: nil
 end

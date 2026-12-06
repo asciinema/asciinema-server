@@ -7,7 +7,7 @@ defmodule Asciinema.Themes do
 
   @themes %{
     "asciinema" => %{
-      name: "asciinema",
+      name: "asciinema Classic",
       fg: "#cccccc",
       bg: "#121314",
       palette: {
@@ -26,6 +26,52 @@ defmodule Asciinema.Themes do
         "#26b0d7",
         "#b954e1",
         "#54e1b9",
+        "#ffffff"
+      }
+    },
+    "asciinema-neo-dark" => %{
+      name: "asciinema Neo Dark",
+      fg: "#cdd0d6",
+      bg: "#191c22",
+      palette: {
+        "#292e38",
+        "#fb8069",
+        "#64bc69",
+        "#e1b436",
+        "#68a2ec",
+        "#ad8ce5",
+        "#4abdb0",
+        "#c4c8ce",
+        "#858d9b",
+        "#ff9f8c",
+        "#78d47c",
+        "#f8c73e",
+        "#82b9ff",
+        "#c4a3ff",
+        "#55d6c7",
+        "#f4f4f5"
+      }
+    },
+    "asciinema-neo-light" => %{
+      name: "asciinema Neo Light",
+      fg: "#34363c",
+      bg: "#f7f7f7",
+      palette: {
+        "#24272e",
+        "#a63724",
+        "#177225",
+        "#7d6000",
+        "#265fa4",
+        "#6b4a9d",
+        "#006e65",
+        "#c4c8ce",
+        "#606970",
+        "#bb422d",
+        "#1f812d",
+        "#8b6b00",
+        "#2f6eb9",
+        "#7b57b1",
+        "#007d73",
         "#ffffff"
       }
     },
@@ -192,10 +238,13 @@ defmodule Asciinema.Themes do
     }
   }
 
-  def terminal_themes, do: Map.keys(@themes)
+  def terminal_themes do
+    first = ["asciinema-neo-dark", "asciinema-neo-light", "asciinema"]
+    first ++ Enum.sort_by(Map.keys(@themes) -- first, &display_name/1)
+  end
 
   @doc "Name of the app-wide default theme, used when neither the medium nor its owner sets one."
-  def default_name, do: "asciinema"
+  def default_name, do: "asciinema-neo-dark"
 
   @doc "The theme's first eight ANSI colors, for compact palette previews."
   def preview_colors(theme) do

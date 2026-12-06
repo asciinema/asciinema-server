@@ -20,6 +20,10 @@ defmodule AsciinemaWeb.ErrorJSON do
     }
   end
 
+  def render("500.json", _assigns) do
+    %{type: "internal_server_error", message: "Internal server error"}
+  end
+
   defp format_byte_size(size) do
     cond do
       rem(size, 1024 * 1024) == 0 ->

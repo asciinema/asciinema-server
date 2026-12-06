@@ -7,15 +7,16 @@
 dialog.modal {
   /* Reset dialog defaults */
   max-width: 600px;
-  width: 100%;
-  border: none;
-  border-radius: var(--border-radius-md, 0.375rem);
+  width: calc(100% - 2rem);
+  border: 1px solid var(--color-border-control);
+  border-radius: 3px;
   padding: 0;
-  box-shadow: 0 0.5rem 1rem rgba(0, 0, 0, 0.5);
+  box-shadow: var(--box-shadow-md);
 
   /* Prevent content overflow */
   max-height: 90vh;
   overflow-y: auto;
+  overscroll-behavior-y: contain;
 }
 
 /* Large modal variant */
@@ -26,7 +27,6 @@ dialog.modal-lg {
 /* Backdrop (background overlay) */
 dialog.modal::backdrop {
   background: rgba(0, 0, 0, 0.5);
-  backdrop-filter: blur(2px);
   /* Smooth backdrop fade */
   animation: backdrop-fade-in 0.2s ease-in-out;
 }
@@ -43,13 +43,11 @@ dialog.modal::backdrop {
 /* Smooth open/close animation */
 dialog.modal {
   opacity: 0;
-  transform: scale(0.95);
-  transition: opacity 0.15s ease-out, transform 0.15s ease-out;
+  transition: opacity 0.15s ease-out;
 }
 
 dialog.modal[open] {
   opacity: 1;
-  transform: scale(1);
 }
 
 /* == Modal structure classes == */
@@ -59,9 +57,9 @@ dialog.modal[open] {
   display: flex;
   flex-direction: column;
   width: 100%;
-  background-color: #fff;
+  background-color: var(--color-bg-overlay);
   background-clip: padding-box;
-  border-radius: var(--border-radius-md, 0.375rem);
+  border-radius: 2px;
 }
 
 .modal-header {
@@ -69,15 +67,17 @@ dialog.modal[open] {
   align-items: center;
   justify-content: space-between;
   padding: var(--space-4);
-  border-bottom: 1px solid #dee2e6;
-  border-top-left-radius: var(--border-radius-md, 0.375rem);
-  border-top-right-radius: var(--border-radius-md, 0.375rem);
+  border-bottom: 1px solid var(--color-border);
+  border-top-left-radius: 2px;
+  border-top-right-radius: 2px;
 }
 
 .modal-title {
+  font-family: var(--font-family-heading);
+  text-transform: uppercase;
   margin: 0;
-  font-size: 1.25rem;
-  font-weight: 500;
+  font-size: var(--font-size-xl);
+  font-weight: 400;
   line-height: 1.5;
 }
 
@@ -93,10 +93,10 @@ dialog.modal .modal-close,
 .modal-header button.modal-close {
   background: none;
   border: none;
-  font-size: 1.5rem;
+  border-radius: 0 2px 0 0;
+  font-size: var(--font-size-2xl);
   line-height: 1;
-  color: #000;
-  opacity: 0.5;
+  color: var(--color-text-muted);
   cursor: pointer;
   padding: var(--space-4);
   margin: calc(var(--space-4) * -1) calc(var(--space-4) * -1) calc(var(--space-4) * -1) auto;
@@ -108,33 +108,24 @@ dialog.modal .modal-close,
 
 dialog.modal .modal-close:hover,
 .modal-header button.modal-close:hover {
-  opacity: 0.75;
+  color: var(--color-text-hl);
+  background-color: var(--color-bg-contrast-subtle);
 }
 
 /* == Content helpers == */
 
 dialog.modal pre,
 .modal-body pre {
-  background-color: var(--color-bg-code-block);
   margin-bottom: var(--space-4);
   text-wrap: auto;
 }
 
-dialog.modal .modal-body h2:first-child {
-  margin-top: 0;
+.modal-body .code-with-copy pre {
+  margin-bottom: 0;
 }
 
-dialog.modal input[type=text],
-.modal-body input[type=text] {
-  width: 100%;
-  font-family: var(--font-family-mono);
-  font-size: 14px;
-  color: #212529;
-  background-color: #f7f7f7;
-  border-radius: 3px;
-  border: 1px solid #e0e0e0;
-  margin-bottom: 8px;
-  padding: 9px;
+dialog.modal .modal-body h2:first-child {
+  margin-top: 0;
 }
 
 dialog.modal .modal-body {

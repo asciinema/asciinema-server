@@ -10,7 +10,7 @@ defmodule Asciinema.Streaming.Parser.AsciicastV2Test do
     test "init" do
       result = parse(new(), ~s|{"version": 2, "width": 20, "height": 5}|)
 
-      assert {:ok, [init: %{last_id: 0, time: 0, term_size: {20, 5}, term_theme: nil}], _state} =
+      assert {:ok, {:init, %{last_id: 0, time: 0, term_size: {20, 5}, term_theme: nil}}, _state} =
                result
     end
 
@@ -41,18 +41,17 @@ defmodule Asciinema.Streaming.Parser.AsciicastV2Test do
       ]
 
       assert {:ok,
-              [
-                init: %{
-                  last_id: 0,
-                  time: 0,
-                  term_size: {20, 5},
-                  term_theme: %{
-                    fg: {170, 170, 170},
-                    bg: {187, 187, 187},
-                    palette: ^expected_palette
-                  }
-                }
-              ], _state} = result
+              {:init,
+               %{
+                 last_id: 0,
+                 time: 0,
+                 term_size: {20, 5},
+                 term_theme: %{
+                   fg: {170, 170, 170},
+                   bg: {187, 187, 187},
+                   palette: ^expected_palette
+                 }
+               }}, _state} = result
     end
 
     test "output" do
@@ -61,7 +60,7 @@ defmodule Asciinema.Streaming.Parser.AsciicastV2Test do
         |> parse!(~s|{"version": 2, "width": 20, "height": 5}|)
         |> parse(~s|[0.1, "o", "hello"]|)
 
-      assert {:ok, [output: %{id: 1, time: 100_000, text: "hello"}], _state} = result
+      assert {:ok, {:output, %{id: 1, time: 100_000, text: "hello"}}, _state} = result
     end
 
     test "input" do
@@ -70,7 +69,7 @@ defmodule Asciinema.Streaming.Parser.AsciicastV2Test do
         |> parse!(~s|{"version": 2, "width": 20, "height": 5}|)
         |> parse(~s|[0.1, "i", "h"]|)
 
-      assert {:ok, [input: %{id: 1, time: 100_000, text: "h"}], _state} = result
+      assert {:ok, {:input, %{id: 1, time: 100_000, text: "h"}}, _state} = result
     end
 
     test "resize" do
@@ -79,7 +78,7 @@ defmodule Asciinema.Streaming.Parser.AsciicastV2Test do
         |> parse!(~s|{"version": 2, "width": 20, "height": 5}|)
         |> parse(~s|[0.1, "r", "30x10"]|)
 
-      assert {:ok, [resize: %{id: 1, time: 100_000, term_size: {30, 10}}], _state} = result
+      assert {:ok, {:resize, %{id: 1, time: 100_000, term_size: {30, 10}}}, _state} = result
     end
 
     test "marker" do
@@ -88,7 +87,7 @@ defmodule Asciinema.Streaming.Parser.AsciicastV2Test do
         |> parse!(~s|{"version": 2, "width": 20, "height": 5}|)
         |> parse(~s|[0.1, "m", "intro"]|)
 
-      assert {:ok, [marker: %{id: 1, time: 100_000, label: "intro"}], _state} = result
+      assert {:ok, {:marker, %{id: 1, time: 100_000, label: "intro"}}, _state} = result
     end
 
     test "invalid" do
@@ -130,17 +129,42 @@ defmodule Asciinema.Streaming.Parser.AsciicastV2Test do
         |> parse!(~s|[0.3, "r", "30x10"]|)
         |> parse(~s|[0.4, "m", "intro"]|)
 
-      assert {:ok, [{_, %{id: 4, time: 400_000}}], _state} = result
+      assert {:ok, {_, %{id: 4, time: 400_000}}, _state} = result
+    end
+
+    test "malformed resize geometry errors instead of raising" do
+      result =
+        new()
+        |> parse!(~s|{"version": 2, "width": 80, "height": 24}|)
+        |> parse(~s|[0.1, "r", "bad"]|)
+
+      assert result == {:error, :message_invalid}
+    end
+
+    test "malformed header theme errors instead of raising" do
+      assert parse(new(), ~s|{"version": 2, "width": 80, "height": 24, "theme": "garbage"}|) ==
+               {:error, :message_invalid}
+    end
+
+    test "malformed theme color errors instead of raising" do
+      # Colors.parse returns a 2-tuple for this without raising; the shape
+      # validation must catch it before it can reach the stream server
+      palette = Enum.map_join(1..8, ":", fn _ -> "#000000" end)
+
+      header =
+        ~s|{"version": 2, "width": 80, "height": 24, "theme": {"fg": "rgb(1,2)", "bg": "#000000", "palette": "#{palette}"}}|
+
+      assert parse(new(), header) == {:error, :message_invalid}
     end
 
     defp new, do: AsciicastV2.init()
 
     defp parse(state, binary) do
-      AsciicastV2.parse({:text, binary}, state)
+      AsciicastV2.parse({:text, binary}, state, 0)
     end
 
     defp parse!(state, binary) do
-      {:ok, _actions, state} = AsciicastV2.parse({:text, binary}, state)
+      {:ok, _command, state} = AsciicastV2.parse({:text, binary}, state, 0)
 
       state
     end

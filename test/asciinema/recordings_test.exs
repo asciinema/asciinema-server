@@ -2,10 +2,80 @@ defmodule Asciinema.RecordingsTest do
   use Asciinema.DataCase, async: true
   import Asciinema.Factory
   import Asciinema.ZstdTestHelpers
+  alias Asciinema.AppEnv
+  alias Asciinema.FileStore.Local
   alias Asciinema.Recordings
-  alias Asciinema.Recordings.{Asciicast, AsciicastStats, Query}
+  alias Asciinema.Recordings.{Asciicast, AsciicastStats, Paths, Query}
 
   describe "create_asciicast/3" do
+    @tag :tmp_dir
+    test "uses the same missing-env destination for uploads and legacy migrations", %{
+      tmp_dir: tmp_dir
+    } do
+      store_root = Path.join(tmp_dir, "store")
+      AppEnv.put(Local, path: store_root)
+      AppEnv.put(Paths, recording: "recordings/{env:PROJECT}/{id}.{ext}")
+
+      upload = fixture(:upload, %{path: "2/minimal.cast"})
+      assert {:ok, recording} = Recordings.create_asciicast(insert(:user), upload.path)
+      assert recording.path == "recordings/_/#{recording.id}.cast.zst"
+      bytes = File.read!(Path.join(store_root, recording.path))
+
+      legacy = insert(:asciicast, env: %{}, compressed: true)
+      legacy = Repo.update!(change(legacy, path: "recordings//#{legacy.id}.cast.zst"))
+      full_legacy_path = Path.join(store_root, legacy.path)
+      File.write!(full_legacy_path, bytes)
+
+      migrated = Recordings.migrate_file(legacy)
+      assert migrated.path == "recordings/_/#{legacy.id}.cast.zst"
+      assert File.read!(Path.join(store_root, migrated.path)) == bytes
+      assert Repo.get!(Asciicast, legacy.id).path == migrated.path
+      refute File.exists?(full_legacy_path)
+    end
+
+    @tag :tmp_dir
+    test "encodes header env values in the storage key without changing metadata", %{
+      tmp_dir: tmp_dir
+    } do
+      store_root = Path.join(tmp_dir, "store")
+      AppEnv.put(Local, path: store_root)
+      AppEnv.put(Paths, recording: "recordings/{env:SHELL}/{id}.{ext}")
+
+      upload = fixture(:upload, %{path: "3/full.cast"})
+      assert {:ok, recording} = Recordings.create_asciicast(insert(:user), upload.path)
+      assert recording.env["SHELL"] == "/usr/bin/fish"
+      assert recording.path == "recordings/%2Fusr%2Fbin%2Ffish/#{recording.id}.cast.zst"
+      assert File.regular?(Path.join(store_root, recording.path))
+    end
+
+    for version <- [2, 3] do
+      test "processes oversized v#{version} resizes safely for text and FTS" do
+        version = unquote(version)
+
+        header =
+          case version do
+            2 -> %{version: 2, width: 80, height: 24}
+            3 -> %{version: 3, term: %{cols: 80, rows: 24}}
+          end
+
+        path = Briefly.create!()
+
+        File.write!(path, """
+        #{Jason.encode!(header)}
+        [0.5,"o","before "]
+        [0.6,"r","4294967296x4294967296"]
+        [0.7,"o","after"]
+        """)
+
+        assert {:ok, recording} = Recordings.create_asciicast(insert(:user), path)
+        assert Recordings.text(recording) == "before after\n"
+
+        assert recording
+               |> Recordings.event_stream()
+               |> Recordings.generate_fts_content(80, 24) == "before after "
+      end
+    end
+
     test "json file, v1 format" do
       user = insert(:user)
       cli = insert(:cli, user: user)
@@ -325,6 +395,29 @@ defmodule Asciinema.RecordingsTest do
   end
 
   describe "update_asciicast/2" do
+    test "accepts positive playback speeds and clearing the override" do
+      asciicast = insert(:asciicast)
+
+      for {speed, expected} <- [{"0.5", 0.5}, {"1", 1.0}, {"2", 2.0}] do
+        assert {:ok, updated} = Recordings.update_asciicast(asciicast, %{"speed" => speed})
+        assert updated.speed == expected
+      end
+
+      asciicast = insert(:asciicast, speed: 2.0)
+
+      assert {:ok, %Asciicast{speed: nil}} =
+               Recordings.update_asciicast(asciicast, %{"speed" => ""})
+    end
+
+    test "rejects non-positive playback speeds" do
+      asciicast = insert(:asciicast)
+
+      for speed <- ["0", "-1"] do
+        assert {:error, changeset} = Recordings.update_asciicast(asciicast, %{"speed" => speed})
+        assert %{speed: ["must be greater than 0.0"]} = errors_on(changeset)
+      end
+    end
+
     test "updates the keystroke overlay setting" do
       asciicast = insert(:asciicast, keystroke_overlay: false)
 
@@ -403,7 +496,7 @@ defmodule Asciinema.RecordingsTest do
       result = Recordings.lookup_asciicast(id, load_snapshot: true)
       assert result.id == asciicast.id
       assert %Asciinema.Recordings.Snapshot{} = result.snapshot
-      assert length(result.snapshot.lines) == 1
+      assert length(result.snapshot.rows) == 1
     end
   end
 
@@ -741,7 +834,32 @@ defmodule Asciinema.RecordingsTest do
     end
   end
 
+  describe "stream_ids/1" do
+    test "streams every ID across page boundaries" do
+      recordings = insert_list(101, :asciicast, user: insert(:user))
+
+      ids =
+        %Query{scope: :system, archived: :include}
+        |> Recordings.stream_ids()
+        |> Enum.to_list()
+
+      assert ids == Enum.map(recordings, & &1.id)
+    end
+  end
+
   describe "delete_asciicast/1" do
+    @tag :tmp_dir
+    test "deletes the row without touching an unsafe legacy file", %{tmp_dir: tmp_dir} do
+      AppEnv.put(Local, path: Path.join(tmp_dir, "store"))
+      outside_path = Path.join(tmp_dir, "outside.cast")
+      File.write!(outside_path, "sentinel")
+      recording = insert(:asciicast, path: "../outside.cast")
+
+      assert {:ok, _} = Recordings.delete_asciicast(recording)
+      refute Repo.get(Asciicast, recording.id)
+      assert File.read!(outside_path) == "sentinel"
+    end
+
     test "v1/v2" do
       asciicast = insert(:asciicast_v1) |> with_file()
       assert {:ok, _asciicast} = Recordings.delete_asciicast(asciicast)
@@ -808,7 +926,7 @@ defmodule Asciinema.RecordingsTest do
 
   describe "generate_snapshot/4" do
     @tag :vt
-    test "returns list of screen lines" do
+    test "returns list of screen rows" do
       output = [{1.0, "a"}, {2.4, "b"}, {2.6, "c"}]
       snapshot = Recordings.generate_snapshot(output, 4, 2, 2.5)
 
@@ -1119,7 +1237,38 @@ defmodule Asciinema.RecordingsTest do
     end
   end
 
+  describe "fetch_cast_path/1" do
+    @tag :tmp_dir
+    test "rejects an unsafe stored path", %{tmp_dir: tmp_dir} do
+      AppEnv.put(Local, path: Path.join(tmp_dir, "store"))
+      recording = build(:asciicast, path: "../outside.cast")
+
+      assert {:error, :invalid_store_path} = Recordings.fetch_cast_path(recording)
+    end
+  end
+
   describe "migrate_file/1" do
+    @tag :tmp_dir
+    test "migrates a safe legacy env directory to its encoded path", %{tmp_dir: tmp_dir} do
+      store_root = Path.join(tmp_dir, "store")
+      AppEnv.put(Local, path: store_root)
+      AppEnv.put(Paths, recording: "recordings/{env:PROJECT}/{id}.{ext}")
+
+      old_path = "recordings/team/api/legacy.cast"
+      full_old_path = Path.join(store_root, old_path)
+      File.mkdir_p!(Path.dirname(full_old_path))
+      File.write!(full_old_path, "recording")
+
+      recording =
+        insert(:asciicast, path: old_path, env: %{"PROJECT" => "team/api"}, compressed: false)
+        |> Recordings.migrate_file()
+
+      assert recording.path == "recordings/team%2Fapi/#{recording.id}.cast"
+      assert Repo.get!(Asciicast, recording.id).path == recording.path
+      assert File.read!(Path.join(store_root, recording.path)) == "recording"
+      refute File.exists?(full_old_path)
+    end
+
     test "is noop when the file path is up to date" do
       asciicast =
         :asciicast
