@@ -236,6 +236,8 @@
                 "PORT=4000"
                 "DATABASE_URL=postgresql://postgres@postgres/postgres"
                 "CACHE_PATH=/var/cache/asciinema"
+                "UPLOAD_REJECT_INPUT=false"
+                "STREAM_REJECT_INPUT=false"
                 # static Env so docker exec'd commands see it too
                 "RELEASE_TMP=/tmp"
                 "SSL_CERT_FILE=${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt"

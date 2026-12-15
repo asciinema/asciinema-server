@@ -28,11 +28,12 @@ defmodule Asciinema.Asciicast.EventStream do
   end
 
   def stats(stream) do
-    {duration, event_count} =
-      Enum.reduce(stream, {0, 0}, fn {time, _, _}, {_prev_time, count} ->
-        {time, count + 1}
+    {duration, event_count, input?} =
+      Enum.reduce(stream, {0, 0, false}, fn {time, code, _}, {_, count, input?} ->
+        {time, count + 1, input? or code == "i"}
       end)
 
-    %{duration: duration / 1, event_count: event_count}
+    stats = %{duration: duration / 1, event_count: event_count}
+    if input?, do: Map.put(stats, :has_input, true), else: stats
   end
 end

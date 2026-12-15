@@ -38,6 +38,8 @@ defmodule AsciinemaWeb.Api.RecordingController do
         raise Asciinema.FileStore.InvalidPathError
 
       {:error, reason} ->
+        if reason == :input_rejected, do: File.rm(upload.path)
+
         conn
         |> put_status(:unprocessable_entity)
         |> render(:error, reason: reason)

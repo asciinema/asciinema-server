@@ -24,6 +24,10 @@ bool_env = fn name, default ->
   end
 end
 
+config :asciinema,
+  upload_reject_input: bool_env.("UPLOAD_REJECT_INPUT", false),
+  stream_reject_input: bool_env.("STREAM_REJECT_INPUT", false)
+
 if bool_env.("PHX_SERVER", false) do
   config :asciinema, AsciinemaWeb.Endpoint, server: true
   config :asciinema, AsciinemaAdmin.Endpoint, server: true

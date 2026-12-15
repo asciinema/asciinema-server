@@ -583,6 +583,7 @@ defmodule Asciinema.Recordings do
   def create_asciicast(user, local_path, attrs \\ %{}, params \\ %{})
       when is_binary(local_path) do
     with {:ok, metadata} <- extract_metadata(local_path),
+         :ok <- validate_upload_input(metadata, attrs),
          :ok <- validate_not_empty(metadata),
          metadata = Map.put(metadata, :filename, normalize_filename(params)),
          changeset = build_asciicast(user, attrs, metadata, params),
@@ -716,13 +717,19 @@ defmodule Asciinema.Recordings do
     if Reader.compressed?(path) do
       {:error, :invalid_format}
     else
-      case V2.fetch_metadata(path) do
-        {:ok, metadata} -> {:ok, metadata}
-        {:error, {:invalid_version, 3}} -> V3.fetch_metadata(path)
-        {:error, {:invalid_version, _} = reason} -> {:error, reason}
+      case V2.fetch_metadata(path, upload: true) do
+        {:v1, attrs} -> V1.fetch_metadata(attrs)
+        {:error, {:invalid_version, 3}} -> V3.fetch_metadata(path, upload: true)
         {:error, :invalid_format} -> V1.fetch_metadata(path)
+        result -> result
       end
     end
+  end
+
+  defp validate_upload_input(metadata, attrs) do
+    if metadata[:has_input] && attrs[:cli_id] && Asciinema.AppEnv.get(:upload_reject_input, false),
+      do: {:error, :input_rejected},
+      else: :ok
   end
 
   defp validate_not_empty(%{event_count: count}) when count > 0, do: :ok

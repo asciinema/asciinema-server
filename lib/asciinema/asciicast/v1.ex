@@ -9,8 +9,11 @@ defmodule Asciinema.Asciicast.V1 do
 
     1 = asciicast["version"]
 
-    asciicast
-    |> Map.fetch!("stdout")
+    events(asciicast)
+  end
+
+  defp events(%{"stdout" => stdout}) when is_list(stdout) do
+    stdout
     |> Stream.map(&parse_event/1)
     |> EventStream.to_absolute_time()
   end
@@ -19,9 +22,9 @@ defmodule Asciinema.Asciicast.V1 do
     {time, "o", data}
   end
 
-  def fetch_metadata(path, opts \\ []) when is_binary(path) and is_list(opts) do
-    with {:ok, attrs} <- parse_file(path, opts),
-         {:ok, stats} <- get_event_stats(path, opts) do
+  def fetch_metadata(source, opts \\ []) do
+    with {:ok, attrs} <- parse_file(source, opts),
+         {:ok, stats} <- get_event_stats(attrs) do
       metadata = %{
         version: 1,
         term_cols: attrs["width"],
@@ -35,9 +38,12 @@ defmodule Asciinema.Asciicast.V1 do
         env: attrs["env"] || %{}
       }
 
-      {:ok, metadata}
+      {:ok,
+       if(Map.has_key?(attrs, "stdin"), do: Map.put(metadata, :has_input, true), else: metadata)}
     end
   end
+
+  defp parse_file(%{"version" => 1} = attrs, _opts), do: {:ok, attrs}
 
   defp parse_file(path, opts) do
     json = Reader.read_iodata!(path, opts)
@@ -53,8 +59,8 @@ defmodule Asciinema.Asciicast.V1 do
     end
   end
 
-  defp get_event_stats(path, opts) do
-    {:ok, path |> event_stream(opts) |> EventStream.stats()}
+  defp get_event_stats(attrs) do
+    {:ok, attrs |> events() |> EventStream.stats()}
   rescue
     FunctionClauseError ->
       {:error, :invalid_format}

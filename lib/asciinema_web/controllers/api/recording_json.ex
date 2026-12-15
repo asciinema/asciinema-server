@@ -35,6 +35,13 @@ defmodule AsciinemaWeb.Api.RecordingJSON do
       :invalid_format ->
         %{type: "validation_failed", message: "This doesn't look like a valid asciicast file"}
 
+      :input_rejected ->
+        %{
+          type: "input_rejected",
+          message:
+            "This server does not accept recordings containing captured keyboard input. Re-record with input capture disabled."
+        }
+
       :empty_recording ->
         %{type: "validation_failed", message: "This recording has no events"}
 

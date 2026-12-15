@@ -240,11 +240,13 @@ defmodule AsciinemaWeb.StreamProducerSocket do
 
         {:stop, :invalid_command, {4005, "message parsing error"}, state}
 
-      {:parser, reason, message} ->
-        Logger.warning("producer/#{state.stream_id}: parser error: #{inspect(reason)}")
-        Logger.debug("producer/#{state.stream_id}: message: #{inspect(message)}")
+      {:parser, _, _} ->
+        Logger.warning("producer/#{state.stream_id}: message parsing error")
 
         {:stop, :message_parsing_error, {4005, "message parsing error"}, state}
+
+      :input_rejected ->
+        {:stop, :input_rejected, {4006, "Disable input capture."}, state}
 
       :stream_not_found ->
         Logger.info("producer/#{state.stream_id}: stream not found or offline")

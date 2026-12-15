@@ -67,7 +67,8 @@ defmodule Asciinema.Asciicast.V2 do
         shell: get_in(header, ["env", "SHELL"])
       }
 
-      {:ok, metadata}
+      {:ok,
+       if(opts[:upload], do: Map.merge(metadata, Map.take(stats, [:has_input])), else: metadata)}
     end
   end
 
@@ -84,6 +85,12 @@ defmodule Asciinema.Asciicast.V2 do
       [] ->
         {:error, :invalid_format}
 
+      {:ok, %{"version" => 1} = attrs} ->
+        if opts[:upload] &&
+             Enum.all?(Stream.drop(Reader.stream_lines!(path, opts), 1), &blank?/1),
+           do: {:v1, attrs},
+           else: {:error, {:invalid_version, 1}}
+
       {:ok, %{"version" => version}} ->
         {:error, {:invalid_version, version}}
 
@@ -97,6 +104,8 @@ defmodule Asciinema.Asciicast.V2 do
         {:error, :invalid_format}
     end
   end
+
+  defp blank?(line), do: Regex.match?(~r/\A[ \t\r\n]*\z/, line)
 
   defp validate_theme(nil), do: :ok
 
