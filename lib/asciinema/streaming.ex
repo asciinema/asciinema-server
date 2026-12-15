@@ -594,7 +594,7 @@ defmodule Asciinema.Streaming do
           {:error, :stream_not_found}
 
         %Stream{run_token: ^run_token} = stream when is_binary(run_token) ->
-          if stream.live,
+          if stream.live and not rejecting?(run_token),
             do: {:ok, persist_broadcast_state!(stream, fields)},
             else: {:error, :stream_not_found}
 
@@ -602,6 +602,30 @@ defmodule Asciinema.Streaming do
           {:error, :invalid_run_token}
       end
     end)
+  end
+
+  def reject_run(id, token, from) do
+    {:ok, worker} =
+      Task.Supervisor.start_child(Asciinema.TaskSupervisor, fn ->
+        revoke_run(id, token)
+        GenServer.reply(from, {:error, :input_rejected})
+      end)
+
+    :global.register_name({__MODULE__, token}, worker)
+  end
+
+  defp rejecting?(token), do: :global.whereis_name({__MODULE__, token}) != :undefined
+
+  defp revoke_run(id, token) do
+    Repo.update_all(
+      where(Stream, id: ^id, run_token: ^token),
+      [set: [live: false, run_token: nil, current_viewer_count: 0]],
+      timeout: 1_000
+    )
+  rescue
+    _ in [DBConnection.ConnectionError, Postgrex.Error] ->
+      Process.sleep(250)
+      revoke_run(id, token)
   end
 
   defp admit_stream(id, attrs) do
@@ -630,7 +654,7 @@ defmodule Asciinema.Streaming do
         {:ok, generate_producer_token()}
 
       {:ok, token} when is_binary(token) and token == stream.run_token ->
-        {:ok, token}
+        if rejecting?(token), do: {:error, :run_superseded}, else: {:ok, token}
 
       {:ok, _token} ->
         {:error, :run_superseded}

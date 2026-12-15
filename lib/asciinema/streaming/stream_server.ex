@@ -25,7 +25,9 @@ defmodule Asciinema.Streaming.StreamServer do
   end
 
   def event(stream_id, event_type, payload) do
-    call(via_tuple(stream_id), {:event, {event_type, payload}})
+    if event_type == :input and Asciinema.AppEnv.get(:stream_reject_input, false),
+      do: call(via_tuple(stream_id), :reject_input, :infinity),
+      else: call(via_tuple(stream_id), {:event, {event_type, payload}})
   end
 
   def heartbeat(stream_id) do
@@ -157,6 +159,14 @@ defmodule Asciinema.Streaming.StreamServer do
     Logger.info("stream/#{state.stream_id}: rejecting call from non-owner producer")
 
     {:reply, {:error, :ownership_lost}, state}
+  end
+
+  def handle_call(:reject_input, from, state) do
+    if state.writer, do: V3.close(state.writer)
+    if state.path, do: File.rm(state.path)
+    Streaming.reject_run(state.stream_id, state.run_token, from)
+    publish(state.stream_id, :end, %{})
+    {:noreply, %{state | producer: nil, writer: nil, path: nil, run_token: nil}}
   end
 
   def handle_call({:event, {:output, data}}, _from, state) do

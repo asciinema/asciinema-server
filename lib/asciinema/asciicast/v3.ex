@@ -68,7 +68,8 @@ defmodule Asciinema.Asciicast.V3 do
         shell: get_in(header, ["env", "SHELL"])
       }
 
-      {:ok, metadata}
+      {:ok,
+       if(opts[:upload], do: Map.merge(metadata, Map.take(stats, [:has_input])), else: metadata)}
     end
   end
 
